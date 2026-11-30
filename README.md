@@ -34,6 +34,19 @@ to the **eMule / Kad2** network to download `ed2k://` files.
 - **Single binary** — `rucio` acts as both daemon (`ruciod`) and CLI depending
   on how it is invoked
 
+## Scope
+
+Rucio is an evolution of eMule/ed2k, not a universal multi-protocol client. It
+keeps what made that network good and rebuilds it on a modern, libp2p-native,
+fully decentralized core — which is why it speaks ed2k/Kad2 natively and can
+download `ed2k://` links alongside native transfers.
+
+BitTorrent and other protocols are out of scope. They share none of that
+lineage — a different content-identity model, a different DHT, a different
+exchange model — and supporting them would mean building and maintaining a
+whole parallel stack, a permanent cost for something mature dedicated clients
+already do well. Rucio stays focused instead.
+
 ## Quick install
 
 ### Container (recommended)
