@@ -501,10 +501,11 @@
       <section class="hero">
         <h1>Decentralized peer-to-peer file sharing</h1>
         <p class="lede">
-          Rucio is a file-sharing application written in Rust over libp2p, with
-          eMule/Kad2 compatibility. No trackers, no central servers, no relays —
-          files are found through a distributed hash table and keyword search,
-          and transferred directly between peers.
+          Rucio runs its own peer-to-peer network — a file-sharing application
+          written in Rust over libp2p, with optional eMule/Kad2 compatibility on
+          the side. No trackers, no central servers, no relays — files are found
+          through a distributed hash table and keyword search, and transferred
+          directly between peers.
         </p>
         <div class="cta">
           <a class="btn btn-primary" href="#download">Download</a>
@@ -598,20 +599,21 @@
           <div class="card">
             <h3>Fully decentralized</h3>
             <p>
-              Peers find each other over mDNS on the local network and a
-              Kademlia DHT on the internet, and search by keyword over
-              Gossipsub. Files then move directly between peers — there are no
-              trackers, no central servers, and no relay nodes carrying your
-              data.
+              Rucio's own network, reachable only by other Rucio nodes. Peers
+              find each other over mDNS on the local network and a Kademlia DHT
+              on the internet, and search by keyword over Gossipsub. Files then
+              move directly between peers — there are no trackers, no central
+              servers, and no relay nodes carrying your data.
             </p>
           </div>
           <div class="card">
             <h3>eMule / Kad2 compatible</h3>
             <p>
-              Rucio bridges to the existing eMule Kad network: keyword search,
-              source lookup and downloads of <code>ed2k://</code> links,
-              including obfuscated connections — all from the same client, side
-              by side with native Rucio transfers.
+              A separate, opt-in bridge to the existing eMule Kad network —
+              independent of Rucio's own network above. Keyword search, source
+              lookup and downloads of <code>ed2k://</code> links, including
+              obfuscated connections, all from the same client and side by side
+              with native Rucio transfers.
             </p>
           </div>
           <div class="card">

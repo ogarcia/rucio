@@ -494,11 +494,11 @@
       <section class="hero">
         <h1>Intercambio descentralizado de archivos P2P</h1>
         <p class="lede">
-          Rucio es una aplicación de intercambio de archivos escrita en Rust
-          sobre libp2p, con compatibilidad eMule/Kad2. Sin trackers, sin
-          servidores centrales, sin relays: los archivos se localizan mediante
-          una tabla hash distribuida y búsqueda por palabras clave, y se
-          transfieren directamente entre pares.
+          Rucio tiene su propia red P2P: una aplicación de intercambio de
+          archivos escrita en Rust sobre libp2p, con compatibilidad eMule/Kad2
+          opcional y aparte. Sin trackers, sin servidores centrales, sin relays:
+          los archivos se localizan mediante una tabla hash distribuida y
+          búsqueda por palabras clave, y se transfieren directamente entre pares.
         </p>
         <div class="cta">
           <a class="btn btn-primary" href="#download">Descargar</a>
@@ -592,6 +592,7 @@
           <div class="card">
             <h3>Totalmente descentralizado</h3>
             <p>
+              La red propia de Rucio, a la que solo llegan otros nodos Rucio.
               Los pares se encuentran por mDNS en la red local y por una DHT
               Kademlia en internet, y buscan por palabra clave mediante
               Gossipsub. Los archivos se mueven después directamente entre
@@ -602,7 +603,8 @@
           <div class="card">
             <h3>Compatible con eMule / Kad2</h3>
             <p>
-              Rucio se conecta con la red Kad de eMule existente: búsqueda por
+              Un puente opcional y aparte a la red Kad de eMule existente,
+              independiente de la red propia de Rucio de arriba: búsqueda por
               palabras clave, localización de fuentes y descargas de enlaces
               <code>ed2k://</code>, incluidas las conexiones ofuscadas, todo
               desde el mismo cliente y junto a las transferencias nativas de
