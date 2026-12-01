@@ -34,6 +34,31 @@ to the **eMule / Kad2** network to download `ed2k://` files.
 - **Single binary** — `rucio` acts as both daemon (`ruciod`) and CLI depending
   on how it is invoked
 
+## How it works
+
+Rucio is an evolution of eMule/ed2k: serverless, hash-identified files found
+through a distributed hash table, rebuilt on [libp2p](https://libp2p.io/). It
+runs **its own peer-to-peer network** — a protocol only Rucio nodes speak:
+
+- **Discovery** — a Kademlia DHT. Files are identified by the BLAKE3 hash of
+  their contents; nodes announce the hashes they have and look up who has a
+  hash they want. Rucio's own DHT, separate from eMule's Kad.
+- **Search** — Gossipsub. Keyword queries are gossiped to connected peers,
+  which answer with the files they share.
+- **Transfer** — direct peer-to-peer, in chunks, each verified against the
+  file's BLAKE3 hash as it arrives. No tracker, no relay for the data itself.
+
+**Port `4321/TCP` is this network, and only other Rucio nodes talk on it.** The
+web panel + API live on `3003/TCP` (a local control surface, not part of the
+P2P network). The optional **eMule / Kad2 bridge** is a *separate* thing on the
+classic eMule ports (`4662/TCP` + `4672/UDP`): it lets Rucio also reach the
+existing eMule/Kad user base and download `ed2k://` files, and it's off unless
+you enable it. Rucio does not interoperate with BitTorrent or eD2K servers by
+design (see [Scope](#scope)).
+
+New to Rucio? The [How it works](docs/user/00-how-it-works.md) guide is a
+one-page mental model of all of the above.
+
 ## Scope
 
 Rucio is an evolution of eMule/ed2k, not a universal multi-protocol client. It

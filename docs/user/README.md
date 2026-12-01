@@ -5,6 +5,7 @@ No knowledge of distributed systems or networking required.
 
 | Document | Description |
 |---|---|
+| [00 — How it works](00-how-it-works.md) | A one-page mental model: the Rucio network, what each port does, and how it differs from the optional eMule bridge |
 | [01 — Installation](01-installation.md) | How to install Rucio from a release binary or from source |
 | [02 — Quick start](02-quick-start.md) | Start the daemon, share a folder and download your first file in five minutes |
 | [03 — Sharing files](03-sharing-files.md) | Adding and removing shared directories, checking indexing progress |
