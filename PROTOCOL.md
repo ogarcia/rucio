@@ -609,10 +609,46 @@ Gossipsub (JSON): `SearchQuery{id,keywords,ttl,requester}`,
 
 ## Appendix C — Test vectors
 
-Normative byte-exact test vectors (postcard encodings of sample messages, a
-BLAKE3 root for a known input, and a bao slice) are published separately and
-generated from the reference implementation. See `tests/` — *(to be added; until
-then, validate against the reference node).*
+Byte-exact vectors are published in
+[`tests/protocol-vectors.json`](tests/protocol-vectors.json), generated from the
+reference implementation (`cargo run -p rucio-core --example gen_protocol_vectors`)
+and guarded by a regression test so they cannot drift. Validate your encoder
+against them.
+
+Sample BLAKE3 root — `blake3("rucio protocol test vector v1")`:
+
+```
+3ca3d40f4fbde970079f2d9904ecc1b2127f4eb3bd13b9dfa322bbfe906d60b7
+```
+
+Selected postcard payloads (hex, **payload only** — prepend the 4-byte LE length
+to form the frame). `R` = the 32-byte root above:
+
+| Message | postcard payload (hex) |
+|---|---|
+| `ManifestRequest{root_hash:R}` | `R` (the 32 bytes) |
+| `ManifestResponse::NotFound` | `01` |
+| `ManifestResponse::Error("no such file")` | `02 0c 6e6f20737563682066696c65` |
+| `ManifestResponse::Ok{R,"ubuntu-24.04.iso",6203355136,4194304,1479}` | `00 R 10 7562756e74752d32342e30342e69736f 80e0fe8d17 80808002 c70b` |
+| `ChunkRequest{R, chunk_idx:5}` | `R 05` |
+| `ChunkResponse::NotFound` | `01` |
+| `HaveResponse::Ok{R, pieces_total:10, bitmap:[0x0b]}` | `00 R 0a 01 0b` |
+| `PinsetRequest` (unit) | *(empty)* |
+
+Reading `ManifestResponse::Ok`: `00` variant tag, 32-byte root, `10` = name
+length 16, the UTF-8 name, then varints `80e0fe8d17` = 6203355136 (size),
+`80808002` = 4194304 (chunk_size), `c70b` = 1479 (chunk_count).
+
+Magnet (`MagnetLink::Display`):
+
+```
+rucio:3ca3d40f4fbde970079f2d9904ecc1b2127f4eb3bd13b9dfa322bbfe906d60b7?name=ubuntu-24.04.iso&size=6203355136&provider=12D3KooWProviderExamplePeerIdAAA
+```
+
+A `tests/protocol-vectors.json` entry also gives the JSON forms of `SearchQuery`
+and `SearchResult`. Normative **bao slice** vectors for the Transfer protocol are
+defined by the [Bao](https://github.com/oconnor663/bao) spec and are not
+duplicated here.
 
 ---
 

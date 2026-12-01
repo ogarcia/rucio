@@ -1,0 +1,178 @@
+//! Generates the normative protocol test vectors published in
+//! `tests/protocol-vectors.json` and referenced by `PROTOCOL.md` (Appendix C).
+//!
+//! Run with:
+//!
+//! ```sh
+//! cargo run -p rucio-core --example gen_protocol_vectors > tests/protocol-vectors.json
+//! ```
+//!
+//! The `protocol_vectors` integration test re-encodes the same messages and
+//! asserts the bytes still match the committed file, so the vectors can never
+//! drift from the implementation silently.
+
+use rucio_core::protocol::chunk::Hash;
+use rucio_core::protocol::have::HaveResponse;
+use rucio_core::protocol::magnet::MagnetLink;
+use rucio_core::protocol::manifest::{ManifestRequest, ManifestResponse};
+use rucio_core::protocol::outboard::OutboardResponse;
+use rucio_core::protocol::pinset::{PinsetEntry, PinsetRequest, PinsetResponse};
+use rucio_core::protocol::search::{QueryId, SearchQuery, SearchResult};
+use rucio_core::protocol::transfer::{ChunkRequest, ChunkResponse};
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+
+/// Deterministic sample root hash: `blake3("rucio protocol test vector v1")`.
+fn sample_root() -> [u8; 32] {
+    Hash::from_bytes(SAMPLE_INPUT).0
+}
+
+const SAMPLE_INPUT: &[u8] = b"rucio protocol test vector v1";
+
+fn pc<T: Serialize>(value: &T) -> String {
+    hex::encode(postcard::to_allocvec(value).expect("postcard encode"))
+}
+
+fn js<T: Serialize>(value: &T) -> Value {
+    serde_json::to_value(value).expect("json encode")
+}
+
+fn main() {
+    let root = sample_root();
+    let root_hex = hex::encode(root);
+    let uuid = "11111111-1111-4111-8111-111111111111";
+
+    // --- request/response messages (postcard, hex) ---
+    let mut postcard = Map::new();
+
+    postcard.insert(
+        "ManifestRequest".into(),
+        pc(&ManifestRequest { root_hash: root }).into(),
+    );
+    postcard.insert(
+        "ManifestResponse.Ok".into(),
+        pc(&ManifestResponse::Ok {
+            root_hash: root,
+            name: "ubuntu-24.04.iso".into(),
+            total_size: 6_203_355_136,
+            chunk_size: 4 * 1024 * 1024,
+            chunk_count: 1479,
+        })
+        .into(),
+    );
+    postcard.insert(
+        "ManifestResponse.NotFound".into(),
+        pc(&ManifestResponse::NotFound).into(),
+    );
+    postcard.insert(
+        "ManifestResponse.Error".into(),
+        pc(&ManifestResponse::Error("no such file".into())).into(),
+    );
+    postcard.insert(
+        "ChunkRequest".into(),
+        pc(&ChunkRequest {
+            root_hash: root,
+            chunk_idx: 5,
+        })
+        .into(),
+    );
+    // NOTE: `data` here is a 4-byte placeholder, NOT a real bao slice; this
+    // vector pins the postcard envelope of the response, not slice bytes.
+    postcard.insert(
+        "ChunkResponse.Ok".into(),
+        pc(&ChunkResponse::Ok {
+            data: vec![0xde, 0xad, 0xbe, 0xef],
+            peers: vec!["12D3KooWProviderExamplePeerIdAAA".into()],
+        })
+        .into(),
+    );
+    postcard.insert(
+        "ChunkResponse.NotFound".into(),
+        pc(&ChunkResponse::NotFound).into(),
+    );
+    postcard.insert(
+        "HaveResponse.Ok".into(),
+        pc(&HaveResponse::Ok {
+            root_hash: root,
+            pieces_total: 10,
+            // chunks 0, 1 and 3 present (LSB-first): 0b0000_1011 = 0x0b
+            bitmap: vec![0x0b],
+        })
+        .into(),
+    );
+    postcard.insert(
+        "OutboardResponse.Ok".into(),
+        pc(&OutboardResponse::Ok {
+            root_hash: root,
+            outboard: vec![0x01, 0x02, 0x03, 0x04],
+        })
+        .into(),
+    );
+    postcard.insert("PinsetRequest".into(), pc(&PinsetRequest).into());
+    postcard.insert(
+        "PinsetResponse.Ok".into(),
+        pc(&PinsetResponse::Ok {
+            version: 42,
+            entries: vec![PinsetEntry {
+                root_hash: root,
+                size: 1024,
+                name: "readme.txt".into(),
+                collection: Some("docs".into()),
+            }],
+        })
+        .into(),
+    );
+
+    // --- gossipsub search messages (JSON) ---
+    let query = SearchQuery {
+        id: QueryId(uuid.into()),
+        keywords: vec!["blade".into(), "runner".into()],
+        ttl: 7,
+        requester: "12D3KooWRequesterExamplePeerIdBBB".into(),
+    };
+    let result = SearchResult {
+        query_id: QueryId(uuid.into()),
+        root_hash: root_hex.clone(),
+        name: "blade.runner.mkv".into(),
+        size: 1_734_000_000,
+        chunk_count: 414,
+        mime_type: Some("video/x-matroska".into()),
+        magnet: format!("rucio:{root_hex}?name=blade.runner.mkv&size=1734000000"),
+        provider: "12D3KooWProviderExamplePeerIdAAA".into(),
+    };
+
+    // --- magnet link (Display) ---
+    let magnet = MagnetLink {
+        root_hash: Hash(root),
+        name: Some("ubuntu-24.04.iso".into()),
+        size: Some(6_203_355_136),
+        providers: vec!["12D3KooWProviderExamplePeerIdAAA".into()],
+    }
+    .to_string();
+
+    let doc = json!({
+        "_comment": "Normative Rucio protocol test vectors. Generated by \
+                     `cargo run -p rucio-core --example gen_protocol_vectors`. \
+                     Do not edit by hand.",
+        "blake3": {
+            "input_utf8": String::from_utf8_lossy(SAMPLE_INPUT),
+            "root_hex": root_hex,
+        },
+        "framing": {
+            "note": "request/response payloads are sent as [u32 little-endian \
+                     length][postcard payload], max 8 MiB. The hex below is the \
+                     postcard payload only (prepend its little-endian u32 byte \
+                     length to get the full frame).",
+        },
+        "postcard": Value::Object(postcard),
+        "json": {
+            "SearchQuery": js(&query),
+            "SearchResult": js(&result),
+        },
+        "magnet": {
+            "MagnetLink.Display": magnet,
+        },
+    });
+
+    println!("{}", serde_json::to_string_pretty(&doc).expect("serialize"));
+}
