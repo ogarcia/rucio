@@ -137,13 +137,14 @@ directory rather than one per file.
 When a directory is added:
 
 1. `collect_files` walks the tree recursively.
-2. Each file is hashed (`hash_file`) and inserted or updated in `shares`.
+2. Each file is hashed (`hash_file`) and inserted or updated in `shared_files`.
 3. The daemon calls `kad.start_providing` for each hash.
 
 When a directory is removed:
 
-1. All rows with `dir_path` matching the removed directory are deleted.
-2. The daemon stops announcing those hashes.
+1. All rows whose `path` is under the removed directory are deleted
+   (`delete_by_path_prefix`).
+2. The daemon stops announcing those hashes (`StopProviding`).
 
 ### Declarative shares
 

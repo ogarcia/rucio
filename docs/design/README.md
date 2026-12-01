@@ -4,6 +4,12 @@ Internal architecture, protocol decisions and implementation rationale.
 Aimed at contributors and anyone who wants to understand how Rucio works
 under the hood.
 
+> These documents explain **why** Rucio works the way it does. For the
+> normative, byte-level **wire format** — what exactly goes on the wire, enough
+> to build an interoperable client without reading the source — see the
+> [Rucio protocol specification](../../PROTOCOL.md) (`PROTOCOL.md`, at the
+> repository root).
+
 | Document | Description |
 |---|---|
 | [01 — Architecture](01-architecture.md) | Crate layout, fat binary, daemon/CLI split, REST API |

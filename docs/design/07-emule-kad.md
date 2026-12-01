@@ -229,7 +229,9 @@ Connect to source via eMule TCP protocol
 Fetch chunks, verify each with MD4
     │
     ▼
-All chunks done → compute BLAKE3 + ed2k hashset (single read of the file)
+All chunks done → assemble the ed2k hashset from the per-part MD4s already
+                  verified during the download (no file re-read)
+                → compute the BLAKE3 root (one read, by the Rucio indexer)
                 → announce to rucio DHT
                 → record in emule_shared_files (keep seeding to eMule)
                 → state: completed
@@ -254,9 +256,10 @@ ed2k download is offered to the network, serving the chunks already verified.
   entirely within completed slices**. If the peer asks for a slice we don't have
   yet, the upload session is closed rather than serving partial data — we never
   hand out bytes from a half-written chunk.
-- The ed2k **hashset is empty while downloading** (it is computed in a single
-  pass on completion), so the peer's chunk-hash verification engages once the
-  file is done; the complete slices are still served in the meantime.
+- The ed2k **hashset is empty while downloading** (it is assembled on
+  completion from the per-part MD4s verified during the download), so the peer's
+  chunk-hash verification engages once the file is done; the complete slices are
+  still served in the meantime.
 
 The status bitmap is loaded **once per upload session**. Slices that complete
 mid-session are offered on the peer's next connection — conservative (it never
@@ -296,9 +299,11 @@ requests it via `OP_HASHSETREQUEST` (`0x51`) and we answer with
 file_hash(16) | part_count(u16 LE) | part_hash(16) * part_count
 ```
 
-- The hashset is computed in the **same pass** as the completion BLAKE3 hash
-  (one read of the file) and persisted in the `hashset` column — never
-  recomputed, survives restarts.
+- The hashset is **not** recomputed from the file: it is assembled from the
+  per-part MD4 hashes already received and verified against the ed2k root during
+  the download, then persisted in the `hashset` column — never recomputed,
+  survives restarts. (The completion BLAKE3 root is a separate, single read done
+  by the Rucio indexer when the file is folded into the Rucio share.)
 - `ed2k::finalize_hashset` follows eMule's **null-chunk convention** (a trailing
   MD4 of a zero-length chunk when the size is an exact multiple of the chunk
   size) and verifies `MD4(concat(parts))` reproduces the file's ed2k hash before

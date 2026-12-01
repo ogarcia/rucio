@@ -74,7 +74,7 @@ ChunkRequest { root_hash: [u8; 32], chunk_idx: u32 }
 ```rust
 ChunkResponse::Ok {
     data:  Vec<u8>,        // a self-verifying bao slice (proof nodes + bytes)
-    peers: Vec<String>,    // PEX: other known providers (multiaddrs)
+    peers: Vec<String>,    // PEX: other known providers (base58 PeerIds, capped at 8)
 }
 ```
 

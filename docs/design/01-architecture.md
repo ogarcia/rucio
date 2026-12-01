@@ -2,18 +2,24 @@
 
 ## Overview
 
-Rucio is structured as a Cargo workspace with four crates:
+Rucio is structured as a Cargo workspace:
 
 ```
 rucio/
-  rucio-core/      # Shared types: API request/response structs, protocol types
-  rucio-emule/     # eMule/Kad2 protocol implementation (feature-gated)
-  rucio-daemon/    # The node: libp2p networking, download engine, REST API
+  rucio-core/      # Shared pure types: API structs, protocol wire types, BLAKE3/bao hashing (no I/O)
+  rucio-net/       # libp2p networking layer: swarm, behaviours, the request/response wire codec
+  rucio-emule/     # eMule/Kad2 protocol stack (feature-gated)
+  rucio-daemon/    # The node: wires rucio-net + download engine + REST API + SQLite
   rucio-cli/       # The command-line client: speaks to the daemon over HTTP
+  rucio/           # The entry binary: dispatches to daemon or CLI by argv[0]
+  rucio-bootstrap/ # Stable DHT bootstrap / passive indexer node
+  rucio-web/       # Web control panel (Leptos, compiled to WASM by trunk)
+  rucio-tauri/     # Portable desktop app: a thin Tauri shell around the daemon + web UI
 ```
 
-The build produces a **single binary**. Whether it runs as a daemon or as a
-CLI client is determined at startup by inspecting `argv[0]`:
+The default host build produces a **single binary** from the `rucio` crate.
+Whether it runs as a daemon or as a CLI client is determined at startup by
+inspecting `argv[0]`:
 
 ```rust
 if argv[0].contains("ruciod") {
@@ -50,7 +56,9 @@ Key modules:
 | `protocol::magnet` | `MagnetLink` type, `Display` (URL-encodes name), `parse_magnet` |
 | `protocol::hashing` | `hash_file`, `collect_files`, `detect_mime`, `FileHash` |
 | `protocol::node` | `NodeClass` enum: `HighId`, `LowId`, `Unknown` |
-| `protocol::transfer` | Chunk layout constants, `DEFAULT_CHUNK_SIZE` (256 KiB) |
+| `protocol::chunk` | `Hash` (BLAKE3 root) and `CHUNK_SIZE` (4 MiB transfer chunk) |
+| `protocol::bao` | Verified-streaming outboard helpers; `BLOCK_SIZE` (1 MiB, `chunk_log` 10) |
+| `protocol::{manifest,transfer,outboard,have,pinset,search}` | Request/response wire types for the libp2p `request_response` protocols and gossip search |
 | `logging` | `init(prefix)` — centralised `tracing` subscriber setup |
 
 ## rucio-emule
