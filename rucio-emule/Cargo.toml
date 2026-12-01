@@ -11,15 +11,11 @@ description = "eMule/Kad2 compatibility layer for Rucio"
 # async
 tokio    = { workspace = true }
 
-# serialization
-serde    = { workspace = true }
-
 # error handling
 thiserror = { workspace = true }
 anyhow    = { workspace = true }
 
 # hashing
-blake3   = { workspace = true }
 md4      = "0.11"   # ed2k chunk hash computation
 hex      = { workspace = true }
 urlencoding = { workspace = true }
