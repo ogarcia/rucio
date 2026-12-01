@@ -12,7 +12,6 @@ serde       = { workspace = true }
 serde_json  = { workspace = true }
 blake3      = { workspace = true }
 bao-tree    = { workspace = true }
-postcard    = { workspace = true }
 thiserror   = { workspace = true }
 anyhow      = { workspace = true }
 hex         = { workspace = true }
@@ -24,5 +23,8 @@ tracing-subscriber  = { workspace = true }
 utoipa      = { workspace = true }
 
 [dev-dependencies]
+# Only the protocol test vectors (example + test) encode with postcard; the
+# library itself does not. The wire codec lives in rucio-net.
+postcard    = { workspace = true }
 tempfile    = { workspace = true }
 serial_test = "4.0.1"
