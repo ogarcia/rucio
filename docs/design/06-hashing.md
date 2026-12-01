@@ -75,10 +75,12 @@ by the watcher when a file changes.
 The root hash is the primary identifier in magnet links:
 
 ```
-rucio:<hash_hex>?name=<url-encoded-name>&size=<bytes>[&peer=<multiaddr>]...
+rucio:<hash_hex>?name=<url-encoded-name>&size=<bytes>[&provider=<peer_id>]...
 ```
 
-The scheme `rucio:` distinguishes these links from BitTorrent `magnet:` links
+The `provider` parameter is a libp2p **PeerId** (base58), not a multiaddr, and
+may be repeated. The scheme `rucio:` distinguishes these links from BitTorrent
+`magnet:` links
 and makes them grep-friendly. There is no ambiguity — Rucio never parses
 `magnet:` links.
 

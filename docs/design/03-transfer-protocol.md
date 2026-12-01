@@ -1,13 +1,18 @@
 # Transfer protocol
 
-File exchange uses two libp2p `request_response` protocols:
+File exchange uses a family of libp2p `request_response` protocols:
 
 - `/rucio/manifest/1.0.0` — fetch a file's metadata (name, size, chunk count)
 - `/rucio/transfer/1.0.0` — fetch individual chunks (carries Peer Exchange too)
+- `/rucio/outboard/1.0.0` — fetch the whole bao outboard in one shot
+- `/rucio/have/1.0.0` — ask which chunks a peer holds (availability bitmap)
+- `/rucio/pinset/1.0.0` — fetch a peer's published collection (subscriptions)
 
-Pre-1.0 the protocol version tracks Rucio's major version rather than being
-bumped on its own. Messages are length-prefixed and encoded with
-[postcard](https://github.com/jamesmunns/postcard).
+Each message is a single frame — a 4-byte little-endian length prefix followed
+by a [postcard](https://github.com/jamesmunns/postcard)-encoded payload, capped
+at 8 MiB. This doc covers the manifest and transfer protocols and the download
+logic; the **authoritative, byte-level wire format of every protocol** (for
+building an interoperable client) lives in [`PROTOCOL.md`](../../PROTOCOL.md).
 
 ## Chunk layout
 

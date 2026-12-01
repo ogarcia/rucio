@@ -57,7 +57,9 @@ you enable it. Rucio does not interoperate with BitTorrent or eD2K servers by
 design (see [Scope](#scope)).
 
 New to Rucio? The [How it works](docs/user/00-how-it-works.md) guide is a
-one-page mental model of all of the above.
+one-page mental model of all of the above. Building a client? The whole wire
+protocol is specified in [`PROTOCOL.md`](PROTOCOL.md) — Rucio is meant to have
+many interoperable implementations.
 
 ## Scope
 

@@ -1,5 +1,9 @@
 # Documentation
 
+The **[Rucio protocol specification](../PROTOCOL.md)** (`PROTOCOL.md`, at the
+repository root) is the authoritative, byte-level wire format for building an
+interoperable Rucio client without reading the source.
+
 | Directory | Description |
 |---|---|
 | [user/](user/README.md) | End-user guide: installation, configuration and everyday usage |
