@@ -26,8 +26,9 @@
   "customManagers": [
     {
       "customType": "regex",
-      "description": "Keep the trunk version pinned in the Containerfile and container.yml current.",
+      "description": "Keep the trunk version pinned in versions.env (the source of truth the workflows load) and the Containerfile ARG default current.",
       "managerFilePatterns": [
+        "/(^|/)versions\\.env$/",
         "/(^|/)Containerfile$/",
         "/^\\.github/workflows/container\\.yml$/"
       ],
