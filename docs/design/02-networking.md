@@ -208,9 +208,11 @@ consecutive idle cycles (no new results in the last polling window).
 
 ### request_response
 
-File transfer uses libp2p's `request_response` behaviour with two custom
-protocols: `/rucio/manifest/1.0.0` (metadata) and `/rucio/transfer/1.0.0`
-(chunks). See [Transfer protocol](03-transfer-protocol.md) for details.
+File transfer uses libp2p's `request_response` behaviour with a family of custom
+protocols: `/rucio/manifest/1.0.0` (metadata), `/rucio/transfer/1.0.0` (chunks),
+`/rucio/outboard/1.0.0`, `/rucio/have/1.0.0` and `/rucio/pinset/1.0.0`. See
+[Transfer protocol](03-transfer-protocol.md) for the logic and
+[`PROTOCOL.md`](../../PROTOCOL.md) for the wire format.
 
 ### Circuit relay server
 
