@@ -1,4 +1,28 @@
+<div align="center">
+
+<img src="website/rucio-icon.svg" alt="Rucio" width="128" height="128">
+
 # Rucio
+
+**Decentralized peer-to-peer file sharing, rebuilt on libp2p**
+
+*An evolution of eMule/ed2k for modern infrastructure — no trackers, no servers.*
+
+[![release](https://img.shields.io/github/actions/workflow/status/ogarcia/rucio/release.yml?branch=master&style=for-the-badge&label=release&logo=githubactions&logoColor=white)](https://github.com/ogarcia/rucio/actions/workflows/release.yml)
+[![version](https://img.shields.io/github/v/release/ogarcia/rucio?style=for-the-badge&label=version&color=4f6ef7)](https://github.com/ogarcia/rucio/releases/latest)
+[![license](https://img.shields.io/badge/license-GPL--3.0-4f6ef7?style=for-the-badge)](LICENSE)
+<br>
+[![Rust](https://img.shields.io/badge/Rust-single%20binary-dea584?style=for-the-badge&logo=rust&logoColor=black)](#from-source)
+[![libp2p](https://img.shields.io/badge/libp2p-native%20network-4f6ef7?style=for-the-badge)](#how-it-works)
+[![SQLite](https://img.shields.io/badge/SQLite-bundled-003b57?style=for-the-badge&logo=sqlite&logoColor=white)](#how-it-works)
+[![eMule / Kad2](https://img.shields.io/badge/eMule%20%2F%20Kad2-bridge-3b5bdb?style=for-the-badge)](#scope)
+[![container](https://img.shields.io/badge/container-ghcr.io-2496ed?style=for-the-badge&logo=docker&logoColor=white)](https://github.com/ogarcia/rucio/pkgs/container/rucio)
+
+[How it works](#how-it-works) · [Quick install](#quick-install) · [Documentation](#documentation) · [Container](#container-recommended)
+
+</div>
+
+---
 
 A decentralized peer-to-peer file sharing application built in Rust, inspired by
 eMule and MLDonkey and adapted to modern infrastructure.
