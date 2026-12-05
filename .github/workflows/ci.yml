@@ -5,12 +5,16 @@ on:
     branches: [master]
     paths-ignore:
       - "docs/**"
+      - "website/**"
       - "README.md"
+      - "PROTOCOL.md"
       - "LICENSE"
   pull_request:
     paths-ignore:
       - "docs/**"
+      - "website/**"
       - "README.md"
+      - "PROTOCOL.md"
       - "LICENSE"
 
 env:
