@@ -6316,6 +6316,8 @@ version = "0.51.0-dev"
 dependencies = [
  "blake3",
  "hex",
+ "ring",
+ "rustls",
 ]
 
 [[package]]

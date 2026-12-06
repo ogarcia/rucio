@@ -9,6 +9,10 @@ repository.workspace  = true
 
 [dependencies]
 blake3      = { workspace = true }
+# ed3k transport: QUIC with raw Ed25519 public keys (RFC 7250), ALPN ed3k/1.
+# rustls, ring and quinn are reused from the existing dependency tree (libp2p).
+rustls      = { workspace = true, features = ["std"] }
+ring        = { workspace = true }
 
 [dev-dependencies]
 hex         = { workspace = true }
