@@ -345,6 +345,19 @@ pub struct AddOutcome {
     pub duplicates: Vec<String>,
 }
 
+/// Normalise a line to a `rucio:` magnet when it identifies a file by BLAKE3 root:
+/// an existing `rucio:` magnet is taken as-is; a bare 64-hex BLAKE3 root is wrapped
+/// into the minimal magnet. Anything else returns `None`.
+fn rucio_magnet(link: &str) -> Option<String> {
+    if link.starts_with("rucio:") {
+        return Some(link.to_string());
+    }
+    if link.len() == 64 && link.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Some(format!("rucio:{}", link.to_lowercase()));
+    }
+    None
+}
+
 pub async fn api_add_links(
     text: String,
     downloads: RwSignal<Vec<DownloadResponse>>,
@@ -363,14 +376,17 @@ pub async fn api_add_links(
                 body["category_id"] = c.into();
             }
             post_link(&crate::api::api("/api/v1/downloads/ed2k"), &body).await
-        } else if link.starts_with("rucio:") {
-            let mut body = serde_json::json!({ "magnet": link, "providers": [] });
+        } else if let Some(magnet) = rucio_magnet(link) {
+            // A rucio: magnet or a bare BLAKE3 root — both identify a file by its
+            // BLAKE3 root, so they take the same path (searched across every network
+            // that speaks that identity).
+            let mut body = serde_json::json!({ "magnet": magnet, "providers": [] });
             if let Some(c) = category_id {
                 body["category_id"] = c.into();
             }
             post_link(&crate::api::api("/api/v1/downloads"), &body).await
         } else {
-            // Not a rucio: or ed2k:// link — don't even send it.
+            // Not an ed2k:// link, a rucio: magnet or a BLAKE3 root — don't send it.
             LinkOutcome::Rejected
         };
         match outcome {
@@ -1213,7 +1229,7 @@ fn AddModal(
                     </p>
                     <textarea
                         class="link-textarea"
-                        placeholder="rucio:<hash>?name=…&size=…\ned2k://|file|…"
+                        placeholder="rucio:<hash>?name=…&size=…\n<64-hex BLAKE3 root>\ned2k://|file|…"
                         prop:value=move || text.get()
                         on:input=move |e| {
                             text.set(event_target_value(&e));

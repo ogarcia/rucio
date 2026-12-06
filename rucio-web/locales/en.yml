@@ -519,7 +519,7 @@ download:
   sources_count: "%{n} source(s)"
   add_modal:
     title: "Add downloads"
-    hint: "Paste one link per line. Supported: rucio: magnets and ed2k:// links."
+    hint: "Paste one per line: rucio: magnets, a BLAKE3 root, or ed2k:// links."
     rejected: "Couldn't add %{n} link(s) — not a valid rucio: or ed2k:// link. The rest were added; fix these and try again."
     category: "Category"
     auto_none: "Auto / none"

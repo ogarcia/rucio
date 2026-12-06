@@ -517,7 +517,7 @@ download:
   sources_count: "%{n} fuente(s)"
   add_modal:
     title: "Añadir descargas"
-    hint: "Pega un enlace por línea. Se admiten magnets rucio: y enlaces ed2k://."
+    hint: "Pega uno por línea: magnets rucio:, una raíz BLAKE3, o enlaces ed2k://."
     rejected: "No se pudieron añadir %{n} enlace(s) — no son enlaces rucio: o ed2k:// válidos. El resto se añadió; corrige estos e inténtalo de nuevo."
     category: "Categoría"
     auto_none: "Automática / ninguna"
