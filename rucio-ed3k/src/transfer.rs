@@ -45,9 +45,9 @@ pub enum TransferError {
     /// A slot was not granted at once; queueing is not handled yet.
     #[error("peer queued us at rank {0}")]
     Queued(u32),
-    /// A compressed block arrived before zstd support (§12.3, deferred).
-    #[error("compressed blocks not yet supported")]
-    Compressed,
+    /// A compressed block's bytes did not decompress to their declared length.
+    #[error("block decompression failed: {0}")]
+    Decompress(#[from] std::io::Error),
     /// The chaining values did not rebuild the file's root (§12.4).
     #[error("hash answer does not reconstruct the root")]
     BadHashes,
@@ -159,15 +159,21 @@ pub async fn serve(conn: &Connection, file: &ServedFile) -> Result<(), TransferE
                     if end > file.data.len() {
                         return Err(TransferError::Malformed);
                     }
+                    let raw = &file.data[start..end];
+                    // Compress the block when it shrinks it and `raw` was not asked
+                    // for (§12.3); otherwise send the bytes as they are.
+                    let packed = (!br.raw).then(|| crate::compress::compress(raw));
+                    let (bytes, plain) = match packed {
+                        Some(ref p) if p.len() < raw.len() => (p.as_slice(), length),
+                        _ => (raw, 0),
+                    };
                     let block = Block {
                         offset,
-                        size: length,
-                        plain: 0, // uncompressed: the bytes are raw file data
+                        size: bytes.len() as u32,
+                        plain,
                     };
                     write_frame(&mut send, msg_type::BLOCK, &block.encode_to_vec()).await?;
-                    send.write_all(&file.data[start..end])
-                        .await
-                        .map_err(FrameError::from)?;
+                    send.write_all(bytes).await.map_err(FrameError::from)?;
                 }
             }
             // The downloader is done, or sent something the happy path ignores.
@@ -256,11 +262,24 @@ pub async fn download(conn: &Connection, root: blake3::Hash) -> Result<Vec<u8>, 
                 return Err(TransferError::UnexpectedType(frame.type_num));
             }
             let header = Block::decode(frame.body.as_slice())?;
-            if header.plain != 0 {
-                return Err(TransferError::Compressed); // zstd deferred
+            // A block and its decompressed form are each at most 256 KiB (§12.3);
+            // reject anything larger before allocating for it.
+            if header.size as usize > BLOCK_LEN || header.plain as usize > BLOCK_LEN {
+                return Err(TransferError::Malformed);
             }
-            let mut data = vec![0u8; header.size as usize];
-            recv.read_exact(&mut data).await.map_err(FrameError::from)?;
+            let mut wire = vec![0u8; header.size as usize];
+            recv.read_exact(&mut wire).await.map_err(FrameError::from)?;
+            let data = if header.plain == 0 {
+                wire // raw file bytes
+            } else {
+                // Compressed: the bytes decompress to exactly `plain` (§12.3).
+                let plain = header.plain as usize;
+                let out = crate::compress::decompress(&wire, plain)?;
+                if out.len() != plain {
+                    return Err(TransferError::Malformed);
+                }
+                out
+            };
 
             let index = header.offset / BLOCK_LEN as u64;
             let ok = if n == 1 {
@@ -298,9 +317,10 @@ mod tests {
             .collect()
     }
 
-    async fn round_trip(len: usize) {
+    async fn round_trip_data(data: Vec<u8>) {
         let pair = connected_pair().await;
-        let file = ServedFile::new(content(len), "sample.bin");
+        let expected = data.clone();
+        let file = ServedFile::new(data, "sample.bin");
         let root = file.root();
 
         let server_conn = pair.server_conn.clone();
@@ -309,9 +329,13 @@ mod tests {
         let got = download(&pair.client_conn, root).await.unwrap();
         server.await.unwrap().unwrap();
 
-        assert_eq!(got, content(len));
+        assert_eq!(got, expected);
         // The returned bytes carry the very file ID we asked for.
         assert_eq!(hashes::root(&got), root);
+    }
+
+    async fn round_trip(len: usize) {
+        round_trip_data(content(len)).await;
     }
 
     #[tokio::test]
@@ -324,5 +348,17 @@ mod tests {
     async fn downloads_a_single_block_file() {
         // n = 1: no hash exchange, the lone block is verified against the root.
         round_trip(100_000).await;
+    }
+
+    #[tokio::test]
+    async fn downloads_compressed_blocks() {
+        // Highly compressible content, so the uploader sends zstd blocks (§12.3)
+        // and the downloader must decompress them before verifying each one. A
+        // ragged tail across several blocks exercises the per-block path.
+        let mut data = vec![0u8; 700_000];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i / 4096) as u8; // long runs: shrinks hard under zstd
+        }
+        round_trip_data(data).await;
     }
 }

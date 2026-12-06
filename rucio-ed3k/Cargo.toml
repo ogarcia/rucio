@@ -16,6 +16,8 @@ ring        = { workspace = true }
 quinn       = { workspace = true }
 tokio       = { workspace = true }
 prost       = { workspace = true }
+# zstd block decompression (§12.3): pure-Rust, decompress only.
+ruzstd      = { workspace = true }
 thiserror   = { workspace = true }
 
 [dev-dependencies]

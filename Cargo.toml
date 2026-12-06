@@ -106,6 +106,9 @@ quinn       = { version = "0.11", default-features = false, features = ["runtime
 # protobuf for the ed3k message set (reused from the tree; no protoc/codegen,
 # messages are hand-annotated structs)
 prost       = "0.14"
+# zstd block decompression for ed3k transfers (§12.3); pure-Rust decoder, so no
+# C toolchain and no AVX baseline concern. Decompress only — we send uncompressed.
+ruzstd      = { version = "0.9", default-features = false, features = ["std"] }
 
 # error handling
 thiserror   = "2"

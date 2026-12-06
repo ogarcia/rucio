@@ -32,6 +32,7 @@
 //!
 //! Section numbers (§) refer to ed3k's `Protocol.md`.
 
+mod compress;
 pub mod discovery;
 pub mod frame;
 pub mod hashes;

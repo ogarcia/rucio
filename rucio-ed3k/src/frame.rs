@@ -9,9 +9,8 @@
 //! ```
 //!
 //! `tag` and `len` are LEB128 varints of at most 10 bytes; a body is at most
-//! 1 MiB (§5.2). zstd (the `z` bit) arrives with the larger transfer bodies in a
-//! later milestone; for now bodies are sent uncompressed and a compressed frame
-//! is refused.
+//! 1 MiB after decompression (§5.2). Rucio sends bodies uncompressed (`z = 0`),
+//! but a peer may set the `z` bit, and such a body is zstd-decompressed on read.
 
 use prost::Message;
 use quinn::{Connection, RecvStream, SendStream};
@@ -45,9 +44,9 @@ pub enum FrameError {
     /// A `len` above 1 MiB: an unparseable header (§5.2).
     #[error("frame body too large")]
     TooLarge,
-    /// A compressed frame arrived before zstd support (deferred to M4).
-    #[error("compressed frames not yet supported")]
-    Compressed,
+    /// A compressed frame body did not decompress, or exceeded 1 MiB (§5.2).
+    #[error("decompress: {0}")]
+    Decompress(#[from] std::io::Error),
     /// A frame of an unexpected type arrived where another was required.
     #[error("unexpected frame type {0}")]
     UnexpectedType(u64),
@@ -120,12 +119,15 @@ pub async fn read_frame(recv: &mut RecvStream) -> Result<Frame, FrameError> {
     })
 }
 
-/// Decode a frame's body as `M`, refusing compression for now.
+/// Decode a frame's body as `M`, zstd-decompressing it first if the `z` bit is set
+/// (§5.1). A decompressed body above 1 MiB is rejected (§5.2).
 fn decode_body<M: Message + Default>(frame: &Frame) -> Result<M, FrameError> {
     if frame.compressed {
-        return Err(FrameError::Compressed);
+        let body = crate::compress::decompress(&frame.body, MAX_FRAME_BODY)?;
+        Ok(M::decode(body.as_slice())?)
+    } else {
+        Ok(M::decode(frame.body.as_slice())?)
     }
-    Ok(M::decode(frame.body.as_slice())?)
 }
 
 /// Run the `Hello` exchange as the **initiator** (§5.5): open the first exchange,
