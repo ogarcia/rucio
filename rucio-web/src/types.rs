@@ -116,6 +116,10 @@ pub struct Ed3kStatusResponse {
     pub port: Option<u16>,
     #[serde(default)]
     pub bootstrap_peers: usize,
+    #[serde(default)]
+    pub active_downloads: usize,
+    #[serde(default)]
+    pub active_uploads: usize,
 }
 
 // ── Shares ─────────────────────────────────────────────────────────────────
@@ -577,6 +581,14 @@ pub struct MetricsResponse {
     pub download_conns_emule: Option<usize>,
     #[serde(default)]
     pub upload_conns_emule: Option<usize>,
+    /// ed3k-only slice of `session` (rucio = `session` − every slice). `Some` only
+    /// when the ed3k node is running; adds its own column to the split.
+    #[serde(default)]
+    pub session_ed3k: Option<SessionMetrics>,
+    #[serde(default)]
+    pub download_conns_ed3k: Option<usize>,
+    #[serde(default)]
+    pub upload_conns_ed3k: Option<usize>,
 }
 
 #[derive(Deserialize, Clone, Debug)]

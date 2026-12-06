@@ -153,6 +153,12 @@ overlay:
     upload_slots: "Upload slots"
     inbound_conns: "Inbound conns"
     external_ip: "External IP"
+  ed3k:
+    node_id: "Node ID"
+    port: "Port"
+    bootstrap_peers: "Bootstrap peers"
+    active_downloads: "Active downloads"
+    active_uploads: "Active uploads"
   stats:
     title: "Statistics"
     session: "This session"

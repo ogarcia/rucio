@@ -151,6 +151,12 @@ overlay:
     upload_slots: "Ranuras de subida"
     inbound_conns: "Conexiones entrantes"
     external_ip: "IP externa"
+  ed3k:
+    node_id: "ID de nodo"
+    port: "Puerto"
+    bootstrap_peers: "Pares de arranque"
+    active_downloads: "Descargas activas"
+    active_uploads: "Subidas activas"
   stats:
     title: "Estadísticas"
     session: "Esta sesión"

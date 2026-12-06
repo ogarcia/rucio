@@ -9,9 +9,9 @@ use rust_i18n::t;
 
 use crate::icons::{self, Icon};
 use crate::types::{
-    EmuleConnectivity, EmuleStatusResponse, MetricsResponse, PeerInfo, PeersResponse,
-    StatusResponse, UpdateInfo, class_badge, format_ratio, format_size, format_speed_full,
-    format_uptime, reachability_hint,
+    Ed3kStatusResponse, EmuleConnectivity, EmuleStatusResponse, MetricsResponse, PeerInfo,
+    PeersResponse, StatusResponse, UpdateInfo, class_badge, format_ratio, format_size,
+    format_speed_full, format_uptime, reachability_hint,
 };
 
 async fn api_fetch_emule_status() -> Option<EmuleStatusResponse> {
@@ -22,6 +22,20 @@ async fn api_fetch_emule_status() -> Option<EmuleStatusResponse> {
         .json::<EmuleStatusResponse>()
         .await
         .ok()
+}
+
+/// ed3k node status for the node panel. `None` when ed3k is off (route absent on
+/// non-ed3k builds, or the node isn't running).
+async fn api_fetch_ed3k_status() -> Option<Ed3kStatusResponse> {
+    let resp = gloo_net::http::Request::get(&crate::api::api("/api/v1/ed3k/status"))
+        .send()
+        .await
+        .ok()?;
+    if !resp.ok() {
+        return None;
+    }
+    let status = resp.json::<Ed3kStatusResponse>().await.ok()?;
+    status.enabled.then_some(status)
 }
 
 /// Force a release check (the About panel's manual button). The daemon applies
@@ -95,14 +109,25 @@ pub fn NodeStatusPanel(
     // write with `alive` so a late response after the modal closes can't write
     // to a disposed scope.
     let emule: RwSignal<Option<EmuleStatusResponse>> = RwSignal::new(None);
+    let ed3k: RwSignal<Option<Ed3kStatusResponse>> = RwSignal::new(None);
     let alive = Arc::new(AtomicBool::new(true));
     let alive_cleanup = alive.clone();
     on_cleanup(move || alive_cleanup.store(false, Ordering::Relaxed));
+    {
+        let alive = alive.clone();
+        spawn_local(async move {
+            if let Some(s) = api_fetch_emule_status().await
+                && alive.load(Ordering::Relaxed)
+            {
+                emule.set(Some(s));
+            }
+        });
+    }
     spawn_local(async move {
-        if let Some(s) = api_fetch_emule_status().await
+        if let Some(s) = api_fetch_ed3k_status().await
             && alive.load(Ordering::Relaxed)
         {
-            emule.set(Some(s));
+            ed3k.set(Some(s));
         }
     });
 
@@ -205,6 +230,26 @@ pub fn NodeStatusPanel(
                                 </dl>
                             }
                         })}
+                    // ed3k section — only when the ed3k node is running.
+                    {move || ed3k.get().map(|e| view! {
+                        <p class="section-label">"ed3k"</p>
+                        <dl class="panel-dl">
+                            {e.node_id.clone().map(|id| view! {
+                                <dt>{t!("overlay.ed3k.node_id")}</dt>
+                                <dd class="mono">{id}</dd>
+                            })}
+                            {e.port.map(|p| view! {
+                                <dt>{t!("overlay.ed3k.port")}</dt>
+                                <dd>{p.to_string()}</dd>
+                            })}
+                            <dt>{t!("overlay.ed3k.bootstrap_peers")}</dt>
+                            <dd>{e.bootstrap_peers.to_string()}</dd>
+                            <dt>{t!("overlay.ed3k.active_downloads")}</dt>
+                            <dd>{e.active_downloads.to_string()}</dd>
+                            <dt>{t!("overlay.ed3k.active_uploads")}</dt>
+                            <dd>{e.active_uploads.to_string()}</dd>
+                        </dl>
+                    })}
                 </div>
             </div>
         </div>
@@ -263,23 +308,34 @@ pub fn StatsPanel(active_panel: RwSignal<Option<super::Panel>>) -> impl IntoView
                                     <dt>{t!("overlay.stats.uptime")}</dt>
                                     <dd>{format_uptime(s.uptime_secs())}</dd>
                                 </dl>
-                                {match m.session_emule.clone() {
-                                    // eMule active → split the live session by network.
-                                    Some(e) => session_split(
-                                        s.clone(),
-                                        e,
-                                        m.download_conns,
-                                        m.download_conns_emule.unwrap_or(0),
-                                        m.upload_conns,
-                                        m.upload_conns_emule.unwrap_or(0),
-                                    )
-                                    .into_any(),
-                                    // No eMule → a single combined column, as before.
-                                    None => {
+                                {
+                                    // Each active auxiliary network contributes a column;
+                                    // the rucio column is the combined session minus them all.
+                                    let mut slices: Vec<SliceCol> = Vec::new();
+                                    if let Some(e) = m.session_emule.clone() {
+                                        slices.push(SliceCol {
+                                            label: "eMule",
+                                            m: e,
+                                            dl_conns: m.download_conns_emule.unwrap_or(0),
+                                            ul_conns: m.upload_conns_emule.unwrap_or(0),
+                                        });
+                                    }
+                                    if let Some(e) = m.session_ed3k.clone() {
+                                        slices.push(SliceCol {
+                                            label: "ed3k",
+                                            m: e,
+                                            dl_conns: m.download_conns_ed3k.unwrap_or(0),
+                                            ul_conns: m.upload_conns_ed3k.unwrap_or(0),
+                                        });
+                                    }
+                                    if slices.is_empty() {
                                         session_single(s.clone(), m.download_conns, m.upload_conns)
                                             .into_any()
+                                    } else {
+                                        session_split(s.clone(), slices, m.download_conns, m.upload_conns)
+                                            .into_any()
                                     }
-                                }}
+                                }
 
                                 <p class="section-label">{t!("overlay.stats.total")}</p>
                                 <dl class="panel-dl">
@@ -633,90 +689,177 @@ fn session_single(
     }
 }
 
-/// The live session stats split into rucio · eMule · Total columns. `s` is the
-/// combined total (what the daemon already reports), `e` the eMule-only slice;
-/// the rucio column is derived as `s − e` per field so the three always add up.
-#[allow(clippy::too_many_arguments)]
+/// One per-network column in the split stats grid.
+struct SliceCol {
+    label: &'static str,
+    m: crate::types::SessionMetrics,
+    dl_conns: usize,
+    ul_conns: usize,
+}
+
+/// The live session stats split into rucio · <networks…> · Total columns. `s` is
+/// the combined session (what the daemon reports); each entry in `slices` is one
+/// auxiliary network's slice. The rucio column is derived as `s` minus every slice
+/// per field, so every row adds up across the columns.
 fn session_split(
     s: crate::types::SessionMetrics,
-    e: crate::types::SessionMetrics,
+    slices: Vec<SliceCol>,
     download_conns: usize,
-    download_conns_emule: usize,
     upload_conns: usize,
-    upload_conns_emule: usize,
 ) -> impl IntoView {
-    // rucio = total − eMule, per field (saturating: display-only, never negative).
-    let r_dl_spd = s.download_speed.saturating_sub(e.download_speed);
-    let r_ul_spd = s.upload_speed.saturating_sub(e.upload_speed);
-    let r_dl = s.downloaded_bytes.saturating_sub(e.downloaded_bytes);
-    let r_ul = s.uploaded_bytes.saturating_sub(e.uploaded_bytes);
-    let r_cr = s.chunks_received.saturating_sub(e.chunks_received);
-    let r_cs = s.chunks_served.saturating_sub(e.chunks_served);
-    let r_crej = s.chunks_rejected.saturating_sub(e.chunks_rejected);
-    let r_dc = download_conns.saturating_sub(download_conns_emule);
-    let r_uc = upload_conns.saturating_sub(upload_conns_emule);
-    // A per-column ratio from that column's own up/down bytes.
+    // Column count after the row label: rucio + one per slice + Total.
+    let ncol = slices.len() + 2;
+    let cols_style = format!("grid-template-columns: max-content repeat({ncol}, 1fr)");
+
+    // rucio = combined − Σ slices, per field (saturating: display-only, never
+    // negative). One row of the grid is (label, rucio, each slice, total).
+    let sum = |f: fn(&crate::types::SessionMetrics) -> u64| -> u64 {
+        slices.iter().map(|c| f(&c.m)).sum()
+    };
     let ratio = |up: u64, down: u64| -> Option<f64> { (down > 0).then(|| up as f64 / down as f64) };
-    let show_rej = s.chunks_rejected > 0;
+    let dl_conns_sum: usize = slices.iter().map(|c| c.dl_conns).sum();
+    let ul_conns_sum: usize = slices.iter().map(|c| c.ul_conns).sum();
+    let show_rej = s.chunks_rejected > 0 || slices.iter().any(|c| c.m.chunks_rejected > 0);
+
+    // Build the grid cells row by row. Each row: label, rucio, per-slice, total.
+    let mut rows: Vec<(String, String, Vec<String>, String, bool)> = Vec::new();
+    rows.push((
+        t!("overlay.stats.speed_down").to_string(),
+        format_speed_full(s.download_speed.saturating_sub(sum(|m| m.download_speed))),
+        slices
+            .iter()
+            .map(|c| format_speed_full(c.m.download_speed))
+            .collect(),
+        format_speed_full(s.download_speed),
+        false,
+    ));
+    rows.push((
+        t!("overlay.stats.speed_up").to_string(),
+        format_speed_full(s.upload_speed.saturating_sub(sum(|m| m.upload_speed))),
+        slices
+            .iter()
+            .map(|c| format_speed_full(c.m.upload_speed))
+            .collect(),
+        format_speed_full(s.upload_speed),
+        false,
+    ));
+    rows.push((
+        t!("overlay.stats.conns_down").to_string(),
+        download_conns.saturating_sub(dl_conns_sum).to_string(),
+        slices.iter().map(|c| c.dl_conns.to_string()).collect(),
+        download_conns.to_string(),
+        false,
+    ));
+    rows.push((
+        t!("overlay.stats.conns_up").to_string(),
+        upload_conns.saturating_sub(ul_conns_sum).to_string(),
+        slices.iter().map(|c| c.ul_conns.to_string()).collect(),
+        upload_conns.to_string(),
+        false,
+    ));
+    rows.push((
+        t!("overlay.stats.downloaded").to_string(),
+        format_size(
+            s.downloaded_bytes
+                .saturating_sub(sum(|m| m.downloaded_bytes)),
+        ),
+        slices
+            .iter()
+            .map(|c| format_size(c.m.downloaded_bytes))
+            .collect(),
+        format_size(s.downloaded_bytes),
+        false,
+    ));
+    let r_ul = s.uploaded_bytes.saturating_sub(sum(|m| m.uploaded_bytes));
+    let r_dl = s
+        .downloaded_bytes
+        .saturating_sub(sum(|m| m.downloaded_bytes));
+    rows.push((
+        t!("overlay.stats.uploaded").to_string(),
+        format_size(r_ul),
+        slices
+            .iter()
+            .map(|c| format_size(c.m.uploaded_bytes))
+            .collect(),
+        format_size(s.uploaded_bytes),
+        false,
+    ));
+    rows.push((
+        t!("overlay.stats.ratio").to_string(),
+        format_ratio(ratio(r_ul, r_dl), r_ul),
+        slices
+            .iter()
+            .map(|c| {
+                format_ratio(
+                    ratio(c.m.uploaded_bytes, c.m.downloaded_bytes),
+                    c.m.uploaded_bytes,
+                )
+            })
+            .collect(),
+        format_ratio(s.ratio, s.uploaded_bytes),
+        false,
+    ));
+    rows.push((
+        t!("overlay.stats.chunks_received").to_string(),
+        s.chunks_received
+            .saturating_sub(sum(|m| m.chunks_received))
+            .to_string(),
+        slices
+            .iter()
+            .map(|c| c.m.chunks_received.to_string())
+            .collect(),
+        s.chunks_received.to_string(),
+        false,
+    ));
+    rows.push((
+        t!("overlay.stats.chunks_served").to_string(),
+        s.chunks_served
+            .saturating_sub(sum(|m| m.chunks_served))
+            .to_string(),
+        slices
+            .iter()
+            .map(|c| c.m.chunks_served.to_string())
+            .collect(),
+        s.chunks_served.to_string(),
+        false,
+    ));
+    if show_rej {
+        rows.push((
+            t!("overlay.stats.chunks_rejected").to_string(),
+            s.chunks_rejected
+                .saturating_sub(sum(|m| m.chunks_rejected))
+                .to_string(),
+            slices
+                .iter()
+                .map(|c| c.m.chunks_rejected.to_string())
+                .collect(),
+            s.chunks_rejected.to_string(),
+            true,
+        ));
+    }
+
+    let headers: Vec<String> = slices.iter().map(|c| c.label.to_string()).collect();
 
     view! {
-        <div class="stats-split">
+        <div class="stats-split" style=cols_style>
             <span></span>
             <span class="stats-col-h">"rucio"</span>
-            <span class="stats-col-h">"eMule"</span>
+            {headers.into_iter()
+                .map(|h| view! { <span class="stats-col-h">{h}</span> })
+                .collect_view()}
             <span class="stats-col-h">{t!("overlay.stats.col_total")}</span>
 
-            <span class="stats-row-l">{t!("overlay.stats.speed_down")}</span>
-            <span>{format_speed_full(r_dl_spd)}</span>
-            <span>{format_speed_full(e.download_speed)}</span>
-            <span>{format_speed_full(s.download_speed)}</span>
-
-            <span class="stats-row-l">{t!("overlay.stats.speed_up")}</span>
-            <span>{format_speed_full(r_ul_spd)}</span>
-            <span>{format_speed_full(e.upload_speed)}</span>
-            <span>{format_speed_full(s.upload_speed)}</span>
-
-            <span class="stats-row-l">{t!("overlay.stats.conns_down")}</span>
-            <span>{r_dc.to_string()}</span>
-            <span>{download_conns_emule.to_string()}</span>
-            <span>{download_conns.to_string()}</span>
-
-            <span class="stats-row-l">{t!("overlay.stats.conns_up")}</span>
-            <span>{r_uc.to_string()}</span>
-            <span>{upload_conns_emule.to_string()}</span>
-            <span>{upload_conns.to_string()}</span>
-
-            <span class="stats-row-l">{t!("overlay.stats.downloaded")}</span>
-            <span>{format_size(r_dl)}</span>
-            <span>{format_size(e.downloaded_bytes)}</span>
-            <span>{format_size(s.downloaded_bytes)}</span>
-
-            <span class="stats-row-l">{t!("overlay.stats.uploaded")}</span>
-            <span>{format_size(r_ul)}</span>
-            <span>{format_size(e.uploaded_bytes)}</span>
-            <span>{format_size(s.uploaded_bytes)}</span>
-
-            <span class="stats-row-l">{t!("overlay.stats.ratio")}</span>
-            <span>{format_ratio(ratio(r_ul, r_dl), r_ul)}</span>
-            <span>{format_ratio(ratio(e.uploaded_bytes, e.downloaded_bytes), e.uploaded_bytes)}</span>
-            <span>{format_ratio(s.ratio, s.uploaded_bytes)}</span>
-
-            <span class="stats-row-l">{t!("overlay.stats.chunks_received")}</span>
-            <span>{r_cr.to_string()}</span>
-            <span>{e.chunks_received.to_string()}</span>
-            <span>{s.chunks_received.to_string()}</span>
-
-            <span class="stats-row-l">{t!("overlay.stats.chunks_served")}</span>
-            <span>{r_cs.to_string()}</span>
-            <span>{e.chunks_served.to_string()}</span>
-            <span>{s.chunks_served.to_string()}</span>
-
-            {show_rej.then(|| view! {
-                <span class="stats-row-l">{t!("overlay.stats.chunks_rejected")}</span>
-                <span class="dl-error">{r_crej.to_string()}</span>
-                <span class="dl-error">{e.chunks_rejected.to_string()}</span>
-                <span class="dl-error">{s.chunks_rejected.to_string()}</span>
-            })}
+            {rows.into_iter().map(|(label, rucio, cells, total, err)| {
+                let cls = if err { "dl-error" } else { "" };
+                view! {
+                    <span class="stats-row-l">{label}</span>
+                    <span class=cls>{rucio}</span>
+                    {cells.into_iter()
+                        .map(|v| view! { <span class=cls>{v}</span> })
+                        .collect_view()}
+                    <span class=cls>{total}</span>
+                }
+            }).collect_view()}
         </div>
     }
 }
