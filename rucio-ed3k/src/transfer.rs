@@ -10,10 +10,18 @@
 //! bytes *outside* the frame (§12.3), and every block is verified by its own
 //! chaining value before it is kept.
 //!
-//! This is the ideal-case happy path the first version targets: both peers
-//! reachable, a single source, a slot granted at once (`rank = 0`), no queue and
-//! no compression — a `Block`'s bytes are sent as they are (`plain = 0`). zstd
-//! block compression (§12.3) and queueing (§12.5) come later.
+//! Both sides keep the file off the heap where they can: the uploader reads each
+//! block from disk on demand ([`ServedFile::open`]) and the downloader streams its
+//! verified blocks to a [`BlockSink`], so a multi-gigabyte transfer costs a block,
+//! not the file. Blocks may be zstd-compressed (§12.3). The first version serves
+//! the ideal case: both peers reachable, a single source, a slot granted at once
+//! (`rank = 0`), no queue (§12.5).
+
+use std::borrow::Cow;
+use std::fs::File;
+use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::path::Path;
+use std::sync::Mutex;
 
 use prost::Message;
 use quinn::Connection;
@@ -45,9 +53,10 @@ pub enum TransferError {
     /// A slot was not granted at once; queueing is not handled yet.
     #[error("peer queued us at rank {0}")]
     Queued(u32),
-    /// A compressed block's bytes did not decompress to their declared length.
-    #[error("block decompression failed: {0}")]
-    Decompress(#[from] std::io::Error),
+    /// An I/O error: reading a served block, decompressing one, or writing a
+    /// downloaded one to its sink.
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
     /// The chaining values did not rebuild the file's root (§12.4).
     #[error("hash answer does not reconstruct the root")]
     BadHashes,
@@ -64,11 +73,21 @@ fn block_count(size: u64) -> u64 {
     size.div_ceil(BLOCK_LEN as u64)
 }
 
-/// A complete file this node serves, with its hash tree precomputed (§12.4). Holds
-/// the content in memory, which suits the single-file happy path and the tests;
-/// serving from disk is a later concern.
+/// Where a served file's bytes come from.
+enum Source {
+    /// The whole file in memory (tests and small files).
+    Memory(Vec<u8>),
+    /// A file on disk, read a block at a time so a large file is never buffered.
+    Disk(Mutex<File>),
+}
+
+/// A complete file this node serves, with its §12.4 hash tree precomputed. The tree
+/// (one chaining value per 256 KiB block) is small and kept in memory; the content
+/// is either in memory or read from disk a block at a time, so serving a
+/// multi-gigabyte file costs a block, not the file.
 pub struct ServedFile {
-    data: Vec<u8>,
+    source: Source,
+    size: u64,
     name: String,
     root: blake3::Hash,
     cvs: Vec<[u8; 32]>,
@@ -76,13 +95,14 @@ pub struct ServedFile {
 }
 
 impl ServedFile {
-    /// Prepare `data` for serving under `name`, hashing it once.
+    /// Prepare in-memory `data` for serving under `name`, hashing it once.
     pub fn new(data: Vec<u8>, name: impl Into<String>) -> Self {
         let root = hashes::root(&data);
         let cvs = hashes::block_cvs(&data);
         let levels = hashes::tree_levels(&cvs);
         Self {
-            data,
+            size: data.len() as u64,
+            source: Source::Memory(data),
             name: name.into(),
             root,
             cvs,
@@ -90,9 +110,49 @@ impl ServedFile {
         }
     }
 
+    /// Prepare a file on disk for serving under `name`, reading it once to build its
+    /// root and §12.4 tree (§12.4); blocks are then read from it on demand and the
+    /// content is never held in memory.
+    pub fn open(path: &Path, name: impl Into<String>) -> std::io::Result<Self> {
+        let file = File::open(path)?;
+        let size = file.metadata()?.len();
+        let (root, cvs) = hash_file(&file, size)?;
+        let levels = hashes::tree_levels(&cvs);
+        Ok(Self {
+            source: Source::Disk(Mutex::new(file)),
+            size,
+            name: name.into(),
+            root,
+            cvs,
+            levels,
+        })
+    }
+
     /// The file's BLAKE3 root, i.e. its ed3k file ID.
     pub fn root(&self) -> blake3::Hash {
         self.root
+    }
+
+    /// The file's size in bytes.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// The `len` bytes of the file at `offset`, from memory or disk.
+    fn block_bytes(&self, offset: u64, len: usize) -> std::io::Result<Cow<'_, [u8]>> {
+        match &self.source {
+            Source::Memory(data) => {
+                let start = offset as usize;
+                Ok(Cow::Borrowed(&data[start..start + len]))
+            }
+            Source::Disk(file) => {
+                let mut buf = vec![0u8; len];
+                let mut guard = file.lock().unwrap();
+                guard.seek(SeekFrom::Start(offset))?;
+                guard.read_exact(&mut buf)?;
+                Ok(Cow::Owned(buf))
+            }
+        }
     }
 
     fn hash_answer(&self, req: &HashRequest) -> Result<HashAnswer, TransferError> {
@@ -110,6 +170,52 @@ impl ServedFile {
             proof.extend_from_slice(&p);
         }
         Ok(HashAnswer { cvs, proof })
+    }
+}
+
+/// Read a file sequentially once to compute its BLAKE3 root and the chaining value
+/// of every 256 KiB block (§12.4), without holding the whole file in memory.
+fn hash_file(file: &File, size: u64) -> std::io::Result<(blake3::Hash, Vec<[u8; 32]>)> {
+    let mut reader = BufReader::new(file.try_clone()?);
+    let mut root = blake3::Hasher::new();
+    let mut cvs = Vec::with_capacity(block_count(size) as usize);
+    let mut buf = vec![0u8; BLOCK_LEN];
+    let mut index = 0u64;
+    let mut remaining = size;
+    while remaining > 0 {
+        let n = remaining.min(BLOCK_LEN as u64) as usize;
+        reader.read_exact(&mut buf[..n])?;
+        root.update(&buf[..n]);
+        cvs.push(hashes::block_cv(index, &buf[..n]));
+        index += 1;
+        remaining -= n as u64;
+    }
+    Ok((root.finalize(), cvs))
+}
+
+/// Where [`download_to`] writes each verified block. The daemon implements this
+/// over a partial file on disk; [`VecSink`] keeps the whole file in memory.
+pub trait BlockSink {
+    /// Place `bytes` at `offset` in the output, once per block, in request order,
+    /// after the block has been verified against its chaining value.
+    fn put(&mut self, offset: u64, bytes: &[u8]) -> std::io::Result<()>;
+}
+
+/// A [`BlockSink`] that assembles the whole file in memory.
+#[derive(Default)]
+pub struct VecSink {
+    /// The assembled bytes.
+    pub buf: Vec<u8>,
+}
+
+impl BlockSink for VecSink {
+    fn put(&mut self, offset: u64, bytes: &[u8]) -> std::io::Result<()> {
+        let end = offset as usize + bytes.len();
+        if self.buf.len() < end {
+            self.buf.resize(end, 0);
+        }
+        self.buf[offset as usize..end].copy_from_slice(bytes);
+        Ok(())
     }
 }
 
@@ -131,7 +237,7 @@ pub async fn serve(conn: &Connection, file: &ServedFile) -> Result<(), TransferE
 
     // A full FileStatus: complete (empty `have`), slot granted (`rank = 0`).
     let status = FileStatus {
-        size: file.data.len() as u64,
+        size: file.size,
         name: file.name.clone(),
         rank: Some(0),
         ..Default::default()
@@ -154,18 +260,19 @@ pub async fn serve(conn: &Connection, file: &ServedFile) -> Result<(), TransferE
             msg_type::BLOCK_REQUEST => {
                 let br = BlockRequest::decode(frame.body.as_slice())?;
                 for (&offset, &length) in br.offset.iter().zip(&br.length) {
-                    let start = offset as usize;
-                    let end = start + length as usize;
-                    if end > file.data.len() {
+                    if offset
+                        .checked_add(u64::from(length))
+                        .is_none_or(|e| e > file.size)
+                    {
                         return Err(TransferError::Malformed);
                     }
-                    let raw = &file.data[start..end];
+                    let raw = file.block_bytes(offset, length as usize)?;
                     // Compress the block when it shrinks it and `raw` was not asked
                     // for (§12.3); otherwise send the bytes as they are.
-                    let packed = (!br.raw).then(|| crate::compress::compress(raw));
+                    let packed = (!br.raw).then(|| crate::compress::compress(&raw));
                     let (bytes, plain) = match packed {
                         Some(ref p) if p.len() < raw.len() => (p.as_slice(), length),
-                        _ => (raw, 0),
+                        _ => (raw.as_ref(), 0),
                     };
                     let block = Block {
                         offset,
@@ -185,10 +292,24 @@ pub async fn serve(conn: &Connection, file: &ServedFile) -> Result<(), TransferE
     Ok(())
 }
 
-/// Download the whole file named by `root` from `conn` as the downloader, verifying
-/// every block against the root (§12). Returns the file's bytes. Expects a slot at
-/// once (`rank = 0`); a queued answer is an error until queueing lands.
+/// Download the whole file named by `root` into memory, verifying every block
+/// against the root (§12). A convenience over [`download_to`] for tests and small
+/// files; large files should stream to a disk-backed [`BlockSink`].
 pub async fn download(conn: &Connection, root: blake3::Hash) -> Result<Vec<u8>, TransferError> {
+    let mut sink = VecSink::default();
+    download_to(conn, root, &mut sink).await?;
+    Ok(sink.buf)
+}
+
+/// Download the file named by `root` from `conn` as the downloader, writing each
+/// verified block to `sink` as it arrives (§12) and returning the file's size.
+/// Expects a slot at once (`rank = 0`); a queued answer is an error until queueing
+/// lands.
+pub async fn download_to(
+    conn: &Connection,
+    root: blake3::Hash,
+    sink: &mut impl BlockSink,
+) -> Result<u64, TransferError> {
     let (mut send, mut recv) = conn.open_bi().await.map_err(FrameError::from)?;
 
     // Open the stream with the file's root (§12.1).
@@ -238,7 +359,6 @@ pub async fn download(conn: &Connection, root: blake3::Hash) -> Result<Vec<u8>, 
     };
 
     // Pull every block, at most MAX_OUTSTANDING ranges per request (§12.2).
-    let mut out = vec![0u8; size as usize];
     let mut next = 0u64;
     while next < n {
         let batch = (n - next).min(MAX_OUTSTANDING);
@@ -291,18 +411,16 @@ pub async fn download(conn: &Connection, root: blake3::Hash) -> Result<Vec<u8>, 
             if !ok {
                 return Err(TransferError::BadBlock(header.offset));
             }
-            let start = header.offset as usize;
-            let end = start + data.len();
-            if end > out.len() {
+            if header.offset + data.len() as u64 > size {
                 return Err(TransferError::Malformed);
             }
-            out[start..end].copy_from_slice(&data);
+            sink.put(header.offset, &data)?;
         }
         next += batch;
     }
 
     send.finish().map_err(FrameError::from)?;
-    Ok(out)
+    Ok(size)
 }
 
 #[cfg(test)]
@@ -348,6 +466,29 @@ mod tests {
     async fn downloads_a_single_block_file() {
         // n = 1: no hash exchange, the lone block is verified against the root.
         round_trip(100_000).await;
+    }
+
+    #[tokio::test]
+    async fn serves_a_file_from_disk() {
+        // The uploader reads blocks from disk (ServedFile::open), never buffering
+        // the file, and the downloader still gets the exact, verified content.
+        let data = content(660_000);
+        let mut path = std::env::temp_dir();
+        path.push(format!("rucio-ed3k-serve-{}.bin", std::process::id()));
+        std::fs::write(&path, &data).unwrap();
+
+        let pair = connected_pair().await;
+        let file = ServedFile::open(&path, "ondisk.bin").unwrap();
+        let root = file.root();
+        assert_eq!(root, hashes::root(&data)); // open() computed the same root
+
+        let server_conn = pair.server_conn.clone();
+        let server = tokio::spawn(async move { serve(&server_conn, &file).await });
+        let got = download(&pair.client_conn, root).await.unwrap();
+        server.await.unwrap().unwrap();
+
+        std::fs::remove_file(&path).ok();
+        assert_eq!(got, data);
     }
 
     #[tokio::test]
