@@ -200,6 +200,11 @@ from Rucio, part from ed3k.
   stays deferred — it rubs against the stable eMule user hash we keep to avoid
   `DetectHashChanger` bans.
 
+- **B.5 — single add path (done).** A file added by its BLAKE3 root flows through
+  the multi-network coordinator, so the standalone ed3k download trigger (its own
+  endpoint, modal section and single-network plumbing) is gone. The read-only
+  `GET /api/v1/ed3k/status` stays, feeding the node panel (ID, port, activity).
+
 So the multi-network machinery is complete: a Rucio download pulls from Rucio and,
 for any peer that both speaks ed3k and shares the file on eD2K, from ed3k too. The
 remaining reach limit is adoption, not code — today ≈0 peers run ed3k, so this finds
@@ -216,6 +221,13 @@ To download from an ed3k peer we need an ed3k peer to download from. Two routes:
 two Rucio-ed3k nodes against each other (proves our stack is self-consistent), and
 — the real validation — **against eMuleQt**, the reference implementation, which
 is also how the author reviews this branch.
+
+The self-consistent route is covered by an in-process end-to-end test
+(`fetch_reserved_pulls_chunks_over_real_transport`): one node serves a multi-block
+file on a live obfuscated-QUIC listener, and `fetch_reserved` dials it by address
+and pulls only the reserved chunks into the shared `.part`, verifying each block
+against the root (§12.4), while the unreserved region stays a hole. It exercises the
+real dial + obfuscation + ranged-fetch path, not a stub.
 
 ## References
 
