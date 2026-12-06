@@ -2,7 +2,9 @@ name: Container
 
 on:
   push:
-    branches: [master]
+    # `ed3k` builds the experimental ed3k-interop images (tag: ed3k, with the
+    # `ed3k` feature on) so anyone can try the ed3k network from the container.
+    branches: [master, ed3k]
     # Bare semver tags: 0.1.0, 1.2.3-rc1 (no "v" prefix)
     tags: ["[0-9]*"]
     paths-ignore:
@@ -92,7 +94,7 @@ jobs:
       - name: Build (headless + bootstrap + cli, no web-ui)
         run: |
           cargo build --release --locked --target ${{ matrix.target }} \
-            --features emule-compat,web
+            --features emule-compat,web,ed3k
           mkdir -p dist/${{ matrix.arch }}
           cp target/${{ matrix.target }}/release/ruciod          dist/${{ matrix.arch }}/
           cp target/${{ matrix.target }}/release/rucio-bootstrap dist/${{ matrix.arch }}/
@@ -104,7 +106,7 @@ jobs:
       - name: Build (complete, web-ui)
         run: |
           cargo build --release --locked --target ${{ matrix.target }} \
-            -p rucio --features emule-compat,web-ui
+            -p rucio --features emule-compat,web-ui,ed3k
           cp target/${{ matrix.target }}/release/rucio dist/${{ matrix.arch }}/rucio
           strip dist/${{ matrix.arch }}/rucio
 

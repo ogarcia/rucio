@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [features]
 emule-compat = ["rucio-daemon/emule-compat"]
+ed3k         = ["rucio-daemon/ed3k"]
 web-ui       = ["rucio-daemon/web-ui"]
 
 [dependencies]
