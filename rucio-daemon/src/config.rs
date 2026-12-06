@@ -455,7 +455,8 @@ pub struct Ed3kConfig {
 
     /// UDP port the ed3k node listens on (its own port, unrelated to eMule's).
     /// Must be reachable for peers to connect. When running in a container, map it
-    /// with `-p 4663:4663/udp`. Default: 4663. Override via `RUCIOD_ED3K_PORT`.
+    /// with `-p 4673:4673/udp`. Default: 4673 (next to eMule's UDP port, 4672, so
+    /// the number reads as UDP). Override via `RUCIOD_ED3K_PORT`.
     #[serde(default = "Ed3kConfig::default_port")]
     pub port: u16,
 
@@ -479,7 +480,7 @@ impl Ed3kConfig {
     }
 
     fn default_port() -> u16 {
-        4663
+        4673
     }
 }
 

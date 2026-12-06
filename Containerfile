@@ -49,6 +49,10 @@
 #   RUCIOD_EMULE_TCP_PORT      eMule TCP port for incoming peer connections;
 #                              needed for High-ID and faster downloads
 #                              (default: 4662). Map: -p 4662:4662/tcp
+#   RUCIOD_ED3K_PORT           UDP port for the ed3k network (default: 4673).
+#                              Map on the host: -p 4673:4673/udp
+#   RUCIOD_ED3K_ENABLED        Enable the ed3k network (default: true in ed3k
+#                              builds; set to false to turn it off)
 #   RUCIOD_UPNP                Enable UPnP port mapping (default: false in the
 #                              container; set to true only with --network=host)
 #   RUCIO_BOOTSTRAP_CONFIG     Path to the bootstrap config file — optional, defaults to
@@ -155,7 +159,7 @@ EXPOSE 4672/udp
 EXPOSE 4662/tcp
 # ed3k network (ed3k builds, enabled by default): one UDP port for its obfuscated
 # QUIC. Change it with RUCIOD_ED3K_PORT; disable ed3k with RUCIOD_ED3K_ENABLED=false.
-EXPOSE 4663/udp
+EXPOSE 4673/udp
 
 ENTRYPOINT ["/usr/bin/ruciod"]
 
@@ -189,7 +193,7 @@ EXPOSE 4672/udp
 EXPOSE 4662/tcp
 # ed3k network (ed3k builds, enabled by default): one UDP port for its obfuscated
 # QUIC. Change it with RUCIOD_ED3K_PORT; disable ed3k with RUCIOD_ED3K_ENABLED=false.
-EXPOSE 4663/udp
+EXPOSE 4673/udp
 
 ENTRYPOINT ["/usr/bin/ruciod"]
 

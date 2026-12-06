@@ -377,15 +377,15 @@ mod tests {
     #[test]
     fn parses_a_valid_bootstrap_entry() {
         let id = "cf617f4479e97358c9d31741900a90ae";
-        let peer = parse_bootstrap(&format!("{id}@203.0.113.7:4663")).unwrap();
+        let peer = parse_bootstrap(&format!("{id}@203.0.113.7:4673")).unwrap();
         assert_eq!(hex16(&peer.node_id), id);
-        assert_eq!(peer.addr.port(), 4663);
+        assert_eq!(peer.addr.port(), 4673);
     }
 
     #[test]
     fn rejects_malformed_bootstrap_entries() {
         assert!(parse_bootstrap("no-at-sign").is_none());
-        assert!(parse_bootstrap("short@203.0.113.7:4663").is_none());
+        assert!(parse_bootstrap("short@203.0.113.7:4673").is_none());
         assert!(parse_bootstrap("cf617f4479e97358c9d31741900a90ae@not-an-addr").is_none());
     }
 
