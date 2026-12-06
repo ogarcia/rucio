@@ -2290,6 +2290,17 @@ impl DownloadEngine {
     // outboard from the completed file (a final whole-file root check) whenever
     // ed3k contributed, since the accumulated 1 MiB tree skips its regions.
 
+    /// Roots of active downloads that still have queued chunks — the candidates a
+    /// periodic ed3k fetch round offers to the ed3k network.
+    #[cfg(feature = "ed3k")]
+    pub fn active_roots_with_queue(&self) -> Vec<[u8; 32]> {
+        self.active
+            .iter()
+            .filter(|(_, d)| !d.queued.is_empty())
+            .map(|(h, _)| *h)
+            .collect()
+    }
+
     /// Reserve up to `max` queued transfer chunks for the ed3k fetcher, taking
     /// them out of the Rucio request queue so the two networks never fetch the
     /// same chunk. Returns the reserved indices (possibly fewer, or empty when

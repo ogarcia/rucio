@@ -1037,6 +1037,27 @@ pub async fn run_until<F: std::future::Future<Output = ()>>(
     // terminal state (otherwise a download that completes as the last active one
     // is never streamed again and stays "Downloading 100%" until a reload).
     let mut had_downloads = false;
+    // ed3k multi-network fetch: a periodic round offers each active Rucio
+    // download's queued chunks to the ed3k network, so one file can arrive part
+    // from Rucio and part from ed3k (same BLAKE3 identity). Fetches run off the
+    // loop and report back on this channel; `inflight` stops a second round for a
+    // root while one is running, and `cooldown` backs a root off after a round
+    // that found no ed3k source, so a dead file doesn't churn the queue.
+    #[cfg(feature = "ed3k")]
+    let (ed3k_result_tx, mut ed3k_result_rx) =
+        tokio::sync::mpsc::channel::<crate::ed3k::Ed3kFetchOutcome>(32);
+    #[cfg(feature = "ed3k")]
+    let mut ed3k_inflight: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
+    #[cfg(feature = "ed3k")]
+    let mut ed3k_cooldown: std::collections::HashMap<[u8; 32], std::time::Instant> =
+        std::collections::HashMap::new();
+    // Chunks reserved per ed3k fetch round per download: small, so a slow or
+    // sourceless ed3k attempt only briefly withholds a few chunks from Rucio.
+    #[cfg(feature = "ed3k")]
+    const ED3K_FETCH_BATCH: usize = 4;
+    // How long a download waits before another ed3k round after one found nothing.
+    #[cfg(feature = "ed3k")]
+    const ED3K_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(120);
     // Single-use shutdown trigger (process signal or the shell's window-close).
     tokio::pin!(shutdown);
     loop {
@@ -1142,6 +1163,73 @@ pub async fn run_until<F: std::future::Future<Output = ()>>(
                 // Re-probe providers' availability: picks up sources discovered
                 // since the manifest arrived and partial mirrors filling in.
                 engine.refresh_availability().await;
+                // ed3k multi-network round: apply completed fetch outcomes, then
+                // offer each active download's queued chunks to the ed3k network.
+                // Folded here (not on its own select branch) because tokio::select!
+                // does not accept `#[cfg]` on a branch.
+                #[cfg(feature = "ed3k")]
+                {
+                    while let Ok(o) = ed3k_result_rx.try_recv() {
+                        ed3k_inflight.remove(&o.root);
+                        let done: std::collections::HashSet<u32> =
+                            o.done.iter().copied().collect();
+                        for c in &o.reserved {
+                            if done.contains(c) {
+                                engine.on_ed3k_chunk_done(o.root, *c).await;
+                            } else {
+                                engine.fail_ed3k_chunk(o.root, *c).await;
+                            }
+                        }
+                        // Nothing came back: back this root off so a file no ed3k
+                        // peer has doesn't churn its queue every round.
+                        if o.done.is_empty() {
+                            ed3k_cooldown
+                                .insert(o.root, std::time::Instant::now() + ED3K_COOLDOWN);
+                        }
+                    }
+                    if let Some(h) = &ed3k_handle
+                        && h.bootstrap_count() > 0
+                    {
+                        let now = std::time::Instant::now();
+                        ed3k_cooldown.retain(|_, until| *until > now);
+                        for root in engine.active_roots_with_queue() {
+                            if ed3k_inflight.contains(&root)
+                                || ed3k_cooldown.contains_key(&root)
+                            {
+                                continue;
+                            }
+                            let chunks = engine.reserve_ed3k_chunks(root, ED3K_FETCH_BATCH);
+                            if chunks.is_empty() {
+                                continue;
+                            }
+                            let Some(ctx) = engine.ed3k_part_context(&root) else {
+                                for c in chunks {
+                                    engine.fail_ed3k_chunk(root, c).await;
+                                }
+                                continue;
+                            };
+                            ed3k_inflight.insert(root);
+                            let h = std::sync::Arc::clone(h);
+                            let tx = ed3k_result_tx.clone();
+                            tokio::spawn(async move {
+                                let done = crate::ed3k::fetch_reserved(
+                                    &h,
+                                    blake3::Hash::from_bytes(root),
+                                    &ctx,
+                                    &chunks,
+                                )
+                                .await;
+                                let _ = tx
+                                    .send(crate::ed3k::Ed3kFetchOutcome {
+                                        root,
+                                        reserved: chunks,
+                                        done,
+                                    })
+                                    .await;
+                            });
+                        }
+                    }
+                }
             }
             _ = libp2p_bootstrap_tick.tick() => {
                 let peers = node_status.read().await.connected_peers;

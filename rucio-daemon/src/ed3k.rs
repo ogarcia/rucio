@@ -388,7 +388,7 @@ fn chunk_blocks(chunk_idx: u32, chunk_size: u32, total_size: u64) -> Vec<u64> {
 /// those into the download and re-queues the rest. Dials the peer and opens one
 /// file stream (fetching the chaining values once), then fetches chunk by chunk so
 /// a mid-stream failure still banks what already arrived.
-pub async fn fetch_reserved_chunks(
+async fn fetch_reserved_chunks(
     handle: &Ed3kHandle,
     peer: &BootstrapPeer,
     root: blake3::Hash,
@@ -444,6 +444,44 @@ pub async fn fetch_reserved_chunks(
     }
     dl.finish().await.ok();
     Ok(done)
+}
+
+/// The result of one ed3k fetch attempt for a multi-network download, carried back
+/// to the download loop: the chunks it had `reserved` for ed3k and the subset it
+/// actually `done` (wrote and verified). The loop folds `done` into the download
+/// and returns the rest to the Rucio queue.
+pub struct Ed3kFetchOutcome {
+    pub root: [u8; 32],
+    pub reserved: Vec<u32>,
+    pub done: Vec<u32>,
+}
+
+/// Try the known ed3k peers in turn for the reserved `chunks` of `root`, returning
+/// the chunks the first peer that has the file supplies. The candidate peers are
+/// the configured bootstrap nodes for now; the §14 eD2K bridge will feed real
+/// per-file sources later. Returns empty if no ed3k peer serves the file.
+pub async fn fetch_reserved(
+    handle: &Ed3kHandle,
+    root: blake3::Hash,
+    ctx: &Ed3kPartContext,
+    chunks: &[u32],
+) -> Vec<u32> {
+    for peer in &handle.bootstrap {
+        match fetch_reserved_chunks(handle, peer, root, ctx, chunks).await {
+            Ok(done) if !done.is_empty() => {
+                info!(
+                    peer = %peer.addr,
+                    root = %root.to_hex(),
+                    got = done.len(),
+                    "ed3k supplied chunks for a multi-network download"
+                );
+                return done;
+            }
+            Ok(_) => {}
+            Err(e) => debug!(peer = %peer.addr, error = %e, "ed3k source attempt failed"),
+        }
+    }
+    Vec::new()
 }
 
 /// The 16-byte ed3k node ID of a connected peer, from the raw Ed25519 key it
