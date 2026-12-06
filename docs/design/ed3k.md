@@ -1,0 +1,141 @@
+# ed3k interoperability — working roadmap
+
+> **TEMPORARY WORKING DOCUMENT — DELETE BEFORE MERGING `ed3k` INTO `master`.**
+> This is a scratch roadmap to track where the `ed3k` branch is going while it is
+> built. It describes work that does not exist yet, which is the opposite of what
+> design docs in this repo are for. It must not reach `master`: remove it in the
+> final commit (or keep it out of the squash).
+
+## Goal and scope
+
+Rucio is a pure peer-to-peer file-sharing client. ed3k
+([spec](https://github.com/ed3k-protocol/ed3k-spec), by eMuleQt's author
+ModderMule) is a modern eD2K/Kad successor that happens to share Rucio's file
+identity exactly. We implement **only the file-exchange subset** so a Rucio node
+can discover an ed3k peer and download a file from it, fully interoperable with
+the reference implementation (eMuleQt).
+
+Everything the spec layers on top of file exchange is **out of scope** and stays
+in eMuleQt: on-chain credit ledger and token contracts, markets, chaintube,
+subscriptions, proxy, service routing, mail, rooms, chat, live, pubsub, usenet,
+gateways, friends. Rucio shares files; it does not become a platform.
+
+The author gave a scoped green light (issue #1, 2026-12-05) to implement the
+file-exchange core now, and asked to review this branch before any binary ships.
+
+## Why ed3k interop is nearly free at the identity layer
+
+The ed3k file ID is the plain BLAKE3 root of the file contents — exactly what
+Rucio stores as `root_hash` and what `b3sum` prints. The root is independent of
+block size (BLAKE3's tree is fixed at 1 KiB chunks), so Rucio's 1 MiB blocks and
+ed3k's 256 KiB blocks produce the *same* root. A Rucio file already carries its
+ed3k identity with no rehash. `bao.rs` is already block-size-parametric
+(`*_with_block_size` variants, commit `edfb536`), so we can emit/consume ed3k's
+256 KiB hash data and verified slices without touching Rucio's own 1 MiB path.
+
+What is *not* free is the wire: ed3k does not speak libp2p. See below.
+
+## Architecture decision: a separate network stack
+
+ed3k's transport is **obfuscated QUIC + protobuf + its own Kad**, with raw
+Ed25519 public keys (RFC 7250), ALPN `ed3k/1`, and a mandatory obfuscation layer
+*below* QUIC. None of this is a libp2p transport and it cannot be plugged into
+one. ed3k support is therefore a **separate stack running in parallel to Rucio's
+libp2p node** — its own `quinn` endpoint sitting on top of its own obfuscated UDP
+socket — not a new libp2p `Transport`. This is the concrete "parallel stack" cost
+and we accept it deliberately, bounded to the file-exchange subset.
+
+## The transport leg (what libp2p does not give us)
+
+Four layers, bottom to top:
+
+1. **Obfuscation (§4.3–4.5)** — the bespoke part. Every UDP datagram is
+   `salt(8) ‖ mask(magic(4) ‖ kp(1) ‖ pad ‖ body)`, masked with a BLAKE3
+   keyed-XOF keystream derived from the receiver's node-ID prefix (`obf_id`,
+   first 12 bytes). It erases QUIC's fixed bytes and shapes handshake size by
+   fragmenting the 1,200-byte Initial into 2–4 random-sized pieces
+   (`FRAGMENT`). Sits under QUIC: we mask/unmask and fragment/reassemble each
+   datagram before/after QUIC sees it. We already have BLAKE3; the test vectors
+   cover §4.3, so this is validatable byte-for-byte.
+2. **QUIC, ed3k profile (§4.1)** — QUIC v1 + TLS 1.3, raw Ed25519 public keys,
+   ALPN `ed3k/1`, no SNI, no X.509. A `quinn` endpoint configured their way,
+   riding on the obfuscated socket from layer 1. An "exchange" is one
+   bidirectional QUIC stream.
+3. **Framing + compression (§5)** — `tag + length + zstd flag` frames carrying
+   protobuf messages (`prost`), optional zstd. Mechanical.
+4. **Hello + capabilities (§5.5)** — first frame on the first stream is `Hello`
+   with capability bits; we advertise only the file-exchange ones.
+
+## The transfer leg (we mostly have this from the eMule bridge)
+
+File transfer (§12) is close to eMule's model, which Rucio already implements:
+
+- `FileRequest`/`FileStatus` replace `OP_REQUESTFILENAME`/`OP_FILESTATUS`/
+  `OP_STARTUPLOADREQ`/`OP_QUEUERANKING`/… — file named once, piece bitmaps,
+  queue rank (`rank = 0` = upload slot granted).
+- `BlockRequest` asks for 256 KiB-aligned ranges; `Block` carries the bytes
+  (optionally zstd).
+- `HashRequest`/`HashAnswer` (§12.4) is the BLAKE3/Bao tree: block chaining
+  values plus a sibling proof up to the root — our `bao.rs`, at `chunk_log` 8
+  and their proof encoding.
+- Upload queue / slots / scoring: local policy, same shape as eMule's.
+
+So the *semantics* of transfer are understood; the missing work is the transport
+underneath plus the protobuf message plumbing.
+
+## NAT traversal (§9) — deferred
+
+ed3k ships its own self-contained NAT-T (`ReachTest`, signalling-only relays,
+`PROBE` hole punching). libp2p's AutoNAT/DCUtR/relay do not apply to ed3k's
+network. For the first presentable version we **skip §9 entirely** and talk only
+to reachable (`ROUTER`) ed3k peers. The eD2K server-callback punch (§14.3), which
+the eMule bridge already touches, is a later shortcut; full §9 is later still.
+
+## Discovery (§14) — the hook we almost have
+
+ed3k nodes announce ed3k support *through the eD2K network* via a derived eD2K
+user hash (§14.2: eMule 14/111 markers + node-ID prefix; ed3k UDP port = eD2K TCP
+port). Rucio's eMule bridge already receives those user hashes (Kad source
+results, source exchange v2/3/4, `OP_FOUNDSOURCES_OBFU`). Recognising an
+ed3k-capable peer is therefore nearly free; dialling it is the new part.
+
+## Milestones
+
+- **M0 — identity + recognition spike.** Reproduce the §12.4 tree against the
+  test vectors (confirm our `root` = ed3k file-id byte-for-byte) and the §14.2
+  derived user hash (confirm we can spot ed3k peers among the eD2K user hashes
+  the bridge already sees). Pure validation, kept as an interop regression test.
+  Transfers nothing.
+- **M1 — obfuscation layer.** Masked/fragmented UDP socket (§4.3–4.5), validated
+  against the vectors.
+- **M2 — ed3k QUIC.** `quinn` endpoint with raw keys + ALPN `ed3k/1` on top of
+  M1; connect two nodes, exchange `Hello` (§4.1, §5.5).
+- **M3 — framing + messages.** `tag/len/zstd` frames + the file-exchange protobuf
+  subset (§5).
+- **M4 — transfer.** `FileRequest`/`FileStatus`/`BlockRequest`/`Block` +
+  `HashRequest`/`HashAnswer` reusing `bao.rs` (§12.1–12.4).
+- **M5 — discovery + dial.** Recognise an ed3k peer via §14.2 and dial it.
+
+**Presentable target: M0 through M5 = connect to an ed3k peer and download a
+file, in the ideal case.** Explicit exclusions for that first version:
+
+- Both peers open/reachable (`ROUTER`); **no NAT traversal** (§9 skipped).
+- **Single source, no queue contention** (`rank = 0` straight away).
+- **No extensions** at all.
+- **Public network only** (`net_id` empty).
+
+## Testing
+
+To download from an ed3k peer we need an ed3k peer to download from. Two routes:
+two Rucio-ed3k nodes against each other (proves our stack is self-consistent), and
+— the real validation — **against eMuleQt**, the reference implementation, which
+is also how the author reviews this branch.
+
+## References
+
+- Spec: `Protocol.md` §4 (binding), §5 (framing), §6 (identity), §7 (files),
+  §9 (NAT-T), §12 (transfer), §14 (eD2K coexistence).
+- Test vectors: `tests/vectors-v1.md` (+ generator `tests/vectors-gen/`), pinned
+  to `blake3` 1.8.7, `ed25519-dalek` 2.2.0, `curve25519-dalek` 4.1.3, etc.
+- Reusable in Rucio: BLAKE3, `bao.rs` (block-size-parametric), the eMule bridge's
+  queue/slot logic, partial-file serving.
