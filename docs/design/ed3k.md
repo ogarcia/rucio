@@ -189,14 +189,21 @@ from Rucio, part from ed3k.
   queued chunks to the ed3k network off the loop; outcomes fold back in, the rest
   return to the Rucio queue. In-flight + cooldown guards keep a sourceless file
   from churning its queue. **Sources are the configured bootstrap peers for now.**
-- **B.4 — §14 eD2K-bridge sources (todo).** Recognise ed3k-capable peers among the
-  eD2K sources the eMule bridge already finds (§14.2 derived user hash), derive
-  their ed3k endpoint (§14.1), and feed those as per-file sources in place of the
-  blind bootstrap-peer probe.
+- **B.4 — §14 eD2K-bridge sources (done, recognition side).** When the eMule worker
+  merges fresh Kad sources it notes each one: a source whose eD2K user hash is a
+  §14.2 derived ed3k hash has its ed3k endpoint (address at UDP = eD2K TCP port,
+  §14.1) remembered in a TTL'd, bounded, process-wide registry. The multi-network
+  fetch dials the bootstrap peers **plus** these discovered peers (capped per round).
+  A discovered peer is verified by the §14.2 obf_id prefix — all a derived user hash
+  reveals before connecting. Only the **recognition/download** half is wired; the
+  **announce** half (letting others find us via a hash derived from our ed3k node ID)
+  stays deferred — it rubs against the stable eMule user hash we keep to avoid
+  `DetectHashChanger` bans.
 
-So the multi-network *machinery* works end to end today against a known ed3k peer;
-what remains for real-world reach is the §14 discovery that finds, per file, which
-eD2K peers also speak ed3k.
+So the multi-network machinery is complete: a Rucio download pulls from Rucio and,
+for any peer that both speaks ed3k and shares the file on eD2K, from ed3k too. The
+remaining reach limit is adoption, not code — today ≈0 peers run ed3k, so this finds
+sources only against eMuleQt (the reference impl, which bridges the same way).
 
 This section is the basis for the go/no-go note to the spec author: we are not
 diving into an empty pool. The file-exchange core is done and reviewable; the
