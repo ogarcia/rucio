@@ -204,7 +204,7 @@ pub struct HashAnswer {
 /// Error answer on an exchange (§5.6).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Error {
-    /// The error code; see [`error_code`].
+    /// The error code; see [`ErrorCode`].
     #[prost(enumeration = "ErrorCode", tag = "1")]
     pub code: i32,
     /// A hint, in seconds, not to retry sooner; 0 = no hint.

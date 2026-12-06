@@ -31,6 +31,7 @@ use ring::rand::SecureRandom;
 use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
 
+use crate::identity::obf_id;
 use crate::obfs::{self, DIR_FROM, DIR_TO, Kind};
 use crate::tls::NodeKey;
 
@@ -207,10 +208,77 @@ pub fn quic_client_config(key: &NodeKey) -> Result<quinn::ClientConfig, rustls::
     Ok(quinn::ClientConfig::new(Arc::new(quic)))
 }
 
+/// What can go wrong binding an endpoint or dialing a peer.
+#[derive(Debug, thiserror::Error)]
+pub enum TransportError {
+    /// Binding the socket or endpoint failed.
+    #[error("io: {0}")]
+    Io(#[from] io::Error),
+    /// Building the TLS configuration failed.
+    #[error("tls: {0}")]
+    Tls(#[from] rustls::Error),
+    /// Starting the connection failed (bad configuration or address).
+    #[error("connect: {0}")]
+    Connect(#[from] quinn::ConnectError),
+    /// The connection failed during the handshake.
+    #[error("connection: {0}")]
+    Connection(#[from] quinn::ConnectionError),
+}
+
+/// Bind a listening ed3k endpoint on `udp` with this node's key. It accepts
+/// inbound connections, each keyed to this node's own `obf_id` (§4.3). Per §14.1 a
+/// dual-protocol node binds this on the UDP port equal to its advertised eD2K TCP
+/// port. Public network only (empty `net_id`).
+///
+/// This endpoint only accepts; a node that also dials peers uses [`dialer`] on a
+/// separate socket. One socket that both accepts and dials many peers needs the
+/// §4.5 one-port demultiplex, which comes with the daemon integration.
+pub fn listener(key: &NodeKey, udp: UdpSocket) -> Result<quinn::Endpoint, TransportError> {
+    let endpoint = quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        Some(quic_server_config(key)?),
+        Arc::new(ObfsSocket::acceptor(
+            udp,
+            Vec::new(),
+            obf_id(&key.node_id()),
+        )),
+        Arc::new(quinn::TokioRuntime),
+    )?;
+    Ok(endpoint)
+}
+
+/// Build an outbound-only endpoint on `udp` for dialing one peer whose node-ID
+/// prefix (`obf_id`) is known — from the §14.2 hash hint or a node record. Every
+/// datagram is keyed to that peer (§4.3), so the endpoint dials that peer only;
+/// [`connect`] does the dialing. Public network only (empty `net_id`).
+pub fn dialer(udp: UdpSocket, peer_obf_id: [u8; 12]) -> Result<quinn::Endpoint, TransportError> {
+    let endpoint = quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        None,
+        Arc::new(ObfsSocket::initiator(udp, Vec::new(), peer_obf_id)),
+        Arc::new(quinn::TokioRuntime),
+    )?;
+    Ok(endpoint)
+}
+
+/// Dial `addr` over a [`dialer`] endpoint with this node's key, negotiating the
+/// ed3k ALPN. The caller MUST check the connected peer's real node ID against the
+/// prefix it dialed (§14.2, [`crate::discovery::verify_dialed_peer`]).
+pub async fn connect(
+    endpoint: &quinn::Endpoint,
+    key: &NodeKey,
+    addr: SocketAddr,
+) -> Result<quinn::Connection, TransportError> {
+    // SNI is off (§tls), so the server name is a placeholder quinn still requires.
+    let conn = endpoint
+        .connect_with(quic_client_config(key)?, addr, "ed3k")?
+        .await?;
+    Ok(conn)
+}
+
 #[cfg(test)]
 pub(crate) mod testsupport {
     use super::*;
-    use crate::identity::obf_id;
     use crate::tls::{ALPN, peer_public_key};
 
     /// Two connected ed3k endpoints, kept alive by holding their endpoints.
@@ -227,45 +295,19 @@ pub(crate) mod testsupport {
     pub(crate) async fn connected_pair() -> Pair {
         let server_key = NodeKey::generate().unwrap();
         let client_key = NodeKey::generate().unwrap();
-        let server_nid = server_key.node_id();
+        let server_obf = obf_id(&server_key.node_id());
 
         let server_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let server = quinn::Endpoint::new_with_abstract_socket(
-            quinn::EndpointConfig::default(),
-            Some(quic_server_config(&server_key).unwrap()),
-            Arc::new(ObfsSocket::acceptor(
-                server_udp,
-                Vec::new(),
-                obf_id(&server_nid),
-            )),
-            Arc::new(quinn::TokioRuntime),
-        )
-        .unwrap();
+        let server = super::listener(&server_key, server_udp).unwrap();
         let server_addr = server.local_addr().unwrap();
 
         let client_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let client = quinn::Endpoint::new_with_abstract_socket(
-            quinn::EndpointConfig::default(),
-            None,
-            Arc::new(ObfsSocket::initiator(
-                client_udp,
-                Vec::new(),
-                obf_id(&server_nid),
-            )),
-            Arc::new(quinn::TokioRuntime),
-        )
-        .unwrap();
+        let client = super::dialer(client_udp, server_obf).unwrap();
 
         let accept_ep = server.clone();
         let accept = tokio::spawn(async move { accept_ep.accept().await.unwrap().await.unwrap() });
 
-        let client_conn = client
-            .connect_with(
-                quic_client_config(&client_key).unwrap(),
-                server_addr,
-                "ed3k",
-            )
-            .unwrap()
+        let client_conn = super::connect(&client, &client_key, server_addr)
             .await
             .unwrap();
         let server_conn = accept.await.unwrap();
