@@ -759,17 +759,25 @@ pub async fn run_until<F: std::future::Future<Output = ()>>(
     };
 
     // --- ed3k: its own obfuscated-QUIC network (opt-in, independent of eMule) --
+    // An ed3k-only metrics slice, fed alongside the global session metrics so the
+    // stats view can split the live session by network (rucio · eMule · ed3k).
+    // `None` unless the node actually starts.
     #[cfg(feature = "ed3k")]
-    let ed3k_handle = if config.ed3k.enabled {
-        match crate::ed3k::start(&config, db.clone()).await {
-            Ok(h) => Some(Arc::new(h)),
+    let (ed3k_handle, ed3k_metrics) = if config.ed3k.enabled {
+        let slice = Arc::new(metrics::Metrics::new(metrics::instant_to_unix(
+            &Instant::now(),
+        )));
+        let accounting =
+            crate::ed3k::Ed3kMetrics::new(Arc::clone(&session_metrics), Arc::clone(&slice));
+        match crate::ed3k::start(&config, db.clone(), accounting).await {
+            Ok(h) => (Some(Arc::new(h)), Some(slice)),
             Err(e) => {
                 warn!("Failed to start ed3k node: {e}");
-                None
+                (None, None)
             }
         }
     } else {
-        None
+        (None, None)
     };
 
     let app_state = api::AppState {
@@ -786,6 +794,8 @@ pub async fn run_until<F: std::future::Future<Output = ()>>(
         ws_tx: ws_tx.clone(),
         metrics: Arc::clone(&session_metrics),
         emule_metrics: emule_metrics.clone(),
+        #[cfg(feature = "ed3k")]
+        ed3k_metrics: ed3k_metrics.clone(),
         upload_throttle: Arc::clone(&upload_throttle),
         download_throttle: Arc::clone(&download_throttle),
         bandwidth: Arc::clone(&bandwidth),
@@ -1095,6 +1105,11 @@ pub async fn run_until<F: std::future::Future<Output = ()>>(
                 // Advance the eMule instance's speed windows in lockstep.
                 if let Some(em) = &emule_metrics {
                     em.tick();
+                }
+                // Likewise the ed3k-only slice (recorded live on the transfer path).
+                #[cfg(feature = "ed3k")]
+                if let Some(ed) = &ed3k_metrics {
+                    ed.tick();
                 }
                 sample_download_speeds(&db, &live_stats, &mut speed_samples).await;
                 // Refresh per-peer upload rates and prune finished rucio rows.

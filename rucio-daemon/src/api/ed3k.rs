@@ -25,9 +25,14 @@ pub struct Ed3kStatus {
     pub port: Option<u16>,
     /// How many bootstrap peers are configured to dial for downloads.
     pub bootstrap_peers: usize,
+    /// In-flight ed3k downloads right now.
+    pub active_downloads: usize,
+    /// Peers currently downloading from us over ed3k.
+    pub active_uploads: usize,
 }
 
-/// ed3k node status: whether the node is running, its ID and listening port.
+/// ed3k node status: whether the node is running, its ID, listening port and
+/// live transfer activity.
 pub async fn status(State(state): State<AppState>) -> Json<Ed3kStatus> {
     let resp = match state.ed3k.as_ref() {
         Some(handle) => Ed3kStatus {
@@ -35,12 +40,16 @@ pub async fn status(State(state): State<AppState>) -> Json<Ed3kStatus> {
             node_id: Some(hex::encode(handle.node_id())),
             port: Some(state.config.ed3k.port),
             bootstrap_peers: handle.bootstrap_count(),
+            active_downloads: handle.active_downloads(),
+            active_uploads: handle.active_uploads(),
         },
         None => Ed3kStatus {
             enabled: false,
             node_id: None,
             port: None,
             bootstrap_peers: 0,
+            active_downloads: 0,
+            active_uploads: 0,
         },
     };
     Json(resp)

@@ -87,6 +87,25 @@ pub async fn get_metrics(
         (None, None)
     };
 
+    // ed3k slice: present only while the ed3k node runs. Its connection gauges
+    // come straight from the node's own active-transfer counters, which the
+    // rucio/eMule gauges above don't include — so fold them into the totals too,
+    // keeping the "rucio = total − every slice" derivation exact in the UI.
+    #[cfg(feature = "ed3k")]
+    let session_ed3k = state.ed3k_metrics.as_ref().map(|m| m.session_snapshot());
+    #[cfg(not(feature = "ed3k"))]
+    let session_ed3k = None;
+    #[cfg(feature = "ed3k")]
+    let (download_conns_ed3k, upload_conns_ed3k) = match state.ed3k.as_ref() {
+        Some(h) => (Some(h.active_downloads()), Some(h.active_uploads())),
+        None => (None, None),
+    };
+    #[cfg(not(feature = "ed3k"))]
+    let (download_conns_ed3k, upload_conns_ed3k): (Option<usize>, Option<usize>) = (None, None);
+
+    let download_conns = download_conns + download_conns_ed3k.unwrap_or(0);
+    let upload_conns = upload_conns + upload_conns_ed3k.unwrap_or(0);
+
     Ok(Json(MetricsResponse {
         session,
         total,
@@ -95,5 +114,8 @@ pub async fn get_metrics(
         session_emule,
         download_conns_emule,
         upload_conns_emule,
+        session_ed3k,
+        download_conns_ed3k,
+        upload_conns_ed3k,
     }))
 }

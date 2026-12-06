@@ -485,6 +485,10 @@ pub struct AppState {
     /// Parallel eMule-only session metrics, so the stats view can split the live
     /// session by network. `None` when eMule isn't compiled in or is disabled.
     pub emule_metrics: Option<Arc<Metrics>>,
+    /// Parallel ed3k-only session metrics, the ed3k slice of the split. `None`
+    /// when the `ed3k` feature isn't compiled in or the node isn't running.
+    #[cfg(feature = "ed3k")]
+    pub ed3k_metrics: Option<Arc<Metrics>>,
     /// Upload bandwidth throttle (global, across all peers).  0 KB/s = unlimited.
     pub upload_throttle: Arc<TokenBucket>,
     /// Download bandwidth throttle (global, across all peers).  0 KB/s = unlimited.

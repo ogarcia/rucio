@@ -15,6 +15,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result};
 use tokio::net::UdpSocket;
@@ -27,6 +28,72 @@ use rucio_ed3k::transport;
 
 use crate::config::Config;
 use crate::db::{self, Db};
+use crate::metrics::Metrics;
+
+/// Live traffic accounting for the ed3k network. Every byte and chunk is recorded
+/// into both the global session metrics (so the daemon's combined totals include
+/// ed3k) and an ed3k-only slice (so the stats view can break the session down by
+/// network). Also holds the active-connection gauges in each direction.
+#[derive(Clone)]
+pub struct Ed3kMetrics {
+    /// The global session metrics (shared with the rest of the daemon).
+    session: Arc<Metrics>,
+    /// The ed3k-only slice.
+    slice: Arc<Metrics>,
+    active_downloads: Arc<AtomicUsize>,
+    active_uploads: Arc<AtomicUsize>,
+}
+
+impl Ed3kMetrics {
+    /// Build the accounting over the global metrics and a dedicated ed3k slice.
+    pub fn new(session: Arc<Metrics>, slice: Arc<Metrics>) -> Self {
+        Self {
+            session,
+            slice,
+            active_downloads: Arc::new(AtomicUsize::new(0)),
+            active_uploads: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Record one block served to a peer, by its plaintext length.
+    fn record_upload(&self, bytes: u64) {
+        self.session.record_upload(bytes);
+        self.slice.record_upload(bytes);
+    }
+
+    /// Record one block received and verified, by its plaintext length.
+    fn record_download(&self, bytes: u64) {
+        self.session.record_download(bytes);
+        self.slice.record_download(bytes);
+    }
+
+    /// Live count of in-flight download connections.
+    pub fn active_downloads(&self) -> usize {
+        self.active_downloads.load(Ordering::Relaxed)
+    }
+
+    /// Live count of peers currently being served.
+    pub fn active_uploads(&self) -> usize {
+        self.active_uploads.load(Ordering::Relaxed)
+    }
+}
+
+/// Increments a counter for its lifetime, decrementing on drop — so an active-
+/// connection gauge is correct even if the transfer errors out early.
+struct ActiveGuard(Arc<AtomicUsize>);
+
+impl ActiveGuard {
+    fn new(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter.clone())
+    }
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// A bootstrap peer to dial: its node ID (to key the obfuscation, §4.3) and address.
 #[derive(Clone, Copy, Debug)]
@@ -62,6 +129,7 @@ fn hex_decode16(s: &str) -> Option<[u8; 16]> {
 pub struct Ed3kHandle {
     key: Arc<NodeKey>,
     bootstrap: Vec<BootstrapPeer>,
+    metrics: Ed3kMetrics,
     /// The listening endpoint, held so it stays open for the accept loop's lifetime.
     _endpoint: quinn::Endpoint,
 }
@@ -76,11 +144,21 @@ impl Ed3kHandle {
     pub fn bootstrap_count(&self) -> usize {
         self.bootstrap.len()
     }
+
+    /// Live count of in-flight ed3k download connections.
+    pub fn active_downloads(&self) -> usize {
+        self.metrics.active_downloads()
+    }
+
+    /// Live count of peers currently downloading from us over ed3k.
+    pub fn active_uploads(&self) -> usize {
+        self.metrics.active_uploads()
+    }
 }
 
 /// Start the ed3k node: load the identity, bind the listener on `ed3k.port`, and
 /// spawn the accept loop that serves shared files. Returns a handle for downloads.
-pub async fn start(config: &Config, db: Db) -> Result<Ed3kHandle> {
+pub async fn start(config: &Config, db: Db, metrics: Ed3kMetrics) -> Result<Ed3kHandle> {
     let key = Arc::new(crate::ed3k_identity::load_or_create(
         &config.ed3k.identity_path,
     ));
@@ -111,20 +189,22 @@ pub async fn start(config: &Config, db: Db) -> Result<Ed3kHandle> {
         "ed3k node started",
     );
 
-    spawn_accept_loop(endpoint.clone(), db);
+    spawn_accept_loop(endpoint.clone(), db, metrics.clone());
 
     Ok(Ed3kHandle {
         key,
         bootstrap,
+        metrics,
         _endpoint: endpoint,
     })
 }
 
 /// Accept inbound connections forever, serving each from the share table.
-fn spawn_accept_loop(endpoint: quinn::Endpoint, db: Db) {
+fn spawn_accept_loop(endpoint: quinn::Endpoint, db: Db, metrics: Ed3kMetrics) {
     tokio::spawn(async move {
         while let Some(incoming) = endpoint.accept().await {
             let db = db.clone();
+            let metrics = metrics.clone();
             tokio::spawn(async move {
                 let conn = match incoming.await {
                     Ok(c) => c,
@@ -133,7 +213,7 @@ fn spawn_accept_loop(endpoint: quinn::Endpoint, db: Db) {
                         return;
                     }
                 };
-                if let Err(e) = serve_conn(&conn, &db).await {
+                if let Err(e) = serve_conn(&conn, &db, &metrics).await {
                     debug!(error = %e, "ed3k serve failed");
                 }
             });
@@ -143,7 +223,7 @@ fn spawn_accept_loop(endpoint: quinn::Endpoint, db: Db) {
 
 /// Serve one inbound file stream: read the requested root, look it up in the share
 /// table, and serve it from disk — or answer NOT_FOUND.
-async fn serve_conn(conn: &quinn::Connection, db: &Db) -> Result<()> {
+async fn serve_conn(conn: &quinn::Connection, db: &Db, metrics: &Ed3kMetrics) -> Result<()> {
     let (send, recv, root) = transfer::accept_request(conn).await?;
     match db::shares::get_by_hash(db, root.as_bytes()).await? {
         Some(row) => {
@@ -152,7 +232,9 @@ async fn serve_conn(conn: &quinn::Connection, db: &Db) -> Result<()> {
             // Hashing the file to build its tree is blocking work; keep it off the
             // async worker.
             let file = tokio::task::spawn_blocking(move || ServedFile::open(&path, name)).await??;
-            transfer::serve_file(send, recv, &file).await?;
+            let _active = ActiveGuard::new(&metrics.active_uploads);
+            transfer::serve_file_with(send, recv, &file, &mut |bytes| metrics.record_upload(bytes))
+                .await?;
         }
         None => transfer::reject_not_found(send).await?,
     }
@@ -163,12 +245,15 @@ async fn serve_conn(conn: &quinn::Connection, db: &Db) -> Result<()> {
 /// offsets, so a download is never held in memory.
 struct PartSink {
     file: std::fs::File,
+    metrics: Ed3kMetrics,
 }
 
 impl BlockSink for PartSink {
     fn put(&mut self, offset: u64, bytes: &[u8]) -> std::io::Result<()> {
         self.file.seek(SeekFrom::Start(offset))?;
-        self.file.write_all(bytes)
+        self.file.write_all(bytes)?;
+        self.metrics.record_download(bytes.len() as u64);
+        Ok(())
     }
 }
 
@@ -183,8 +268,9 @@ pub async fn download_to_part(
     if handle.bootstrap.is_empty() {
         anyhow::bail!("no ed3k bootstrap peers configured");
     }
+    let _active = ActiveGuard::new(&handle.metrics.active_downloads);
     for peer in &handle.bootstrap {
-        match dial_and_download(&handle.key, peer, root, part_path).await {
+        match dial_and_download(&handle.key, peer, root, part_path, &handle.metrics).await {
             Ok(summary) => {
                 info!(peer = %peer.addr, bytes = summary.size, "ed3k download complete");
                 return Ok(summary);
@@ -239,6 +325,7 @@ async fn dial_and_download(
     peer: &BootstrapPeer,
     root: blake3::Hash,
     part_path: &Path,
+    metrics: &Ed3kMetrics,
 ) -> Result<DownloadSummary> {
     let udp = UdpSocket::bind("0.0.0.0:0").await?;
     let endpoint = transport::dialer(udp, obf_id(&peer.node_id))?;
@@ -258,7 +345,10 @@ async fn dial_and_download(
         .write(true)
         .truncate(true)
         .open(part_path)?;
-    let mut sink = PartSink { file };
+    let mut sink = PartSink {
+        file,
+        metrics: metrics.clone(),
+    };
     let summary = transfer::download_to(&conn, root, &mut sink).await?;
     sink.file.sync_all()?;
     Ok(summary)

@@ -277,9 +277,21 @@ pub async fn serve(conn: &Connection, file: &ServedFile) -> Result<(), TransferE
 /// read (see [`accept_request`]): answer the [`FileStatus`] and satisfy the
 /// downloader's hash and block requests until it closes the stream.
 pub async fn serve_file(
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    file: &ServedFile,
+) -> Result<(), TransferError> {
+    let mut noop = |_: u64| {};
+    serve_file_with(send, recv, file, &mut noop).await
+}
+
+/// Like [`serve_file`], but reports the plaintext length of each block as it is
+/// served through `on_block`, so a caller can account upload traffic per block.
+pub async fn serve_file_with(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
     file: &ServedFile,
+    on_block: &mut (dyn FnMut(u64) + Send),
 ) -> Result<(), TransferError> {
     // A full FileStatus: complete (empty `have`), slot granted (`rank = 0`).
     let status = FileStatus {
@@ -327,6 +339,10 @@ pub async fn serve_file(
                     };
                     write_frame(&mut send, msg_type::BLOCK, &block.encode_to_vec()).await?;
                     send.write_all(bytes).await.map_err(FrameError::from)?;
+                    // Account the block by its plaintext length (file bytes moved),
+                    // not its possibly-compressed wire size, to match the
+                    // downloader's own tally.
+                    on_block(u64::from(length));
                 }
             }
             // The downloader is done, or sent something the happy path ignores.

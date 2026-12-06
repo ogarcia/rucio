@@ -78,6 +78,8 @@ async fn test_state() -> (
         ws_tx,
         metrics: Arc::new(crate::metrics::Metrics::default()),
         emule_metrics: None,
+        #[cfg(feature = "ed3k")]
+        ed3k_metrics: None,
         upload_throttle: Arc::new(crate::throttle::TokenBucket::new(0)),
         download_throttle: Arc::new(crate::throttle::TokenBucket::new(0)),
         bandwidth: Arc::new(crate::throttle::BandwidthState::new(

@@ -122,6 +122,17 @@ pub struct MetricsResponse {
     /// `session_emule` is `None`.
     #[serde(default)]
     pub upload_conns_emule: Option<usize>,
+    /// ed3k-only slice of `session`, present only when the ed3k node is running.
+    /// Another per-network column; the rucio column is `session` minus every
+    /// slice (eMule and ed3k). `None` ⇒ no ed3k column.
+    #[serde(default)]
+    pub session_ed3k: Option<SessionMetrics>,
+    /// ed3k-only slice of `download_conns`. `None` ⇔ `session_ed3k` is `None`.
+    #[serde(default)]
+    pub download_conns_ed3k: Option<usize>,
+    /// ed3k-only slice of `upload_conns`. `None` ⇔ `session_ed3k` is `None`.
+    #[serde(default)]
+    pub upload_conns_ed3k: Option<usize>,
 }
 
 // ---------------------------------------------------------------------------
