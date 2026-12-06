@@ -71,6 +71,11 @@ impl Ed3kHandle {
     pub fn node_id(&self) -> [u8; 16] {
         self.key.node_id()
     }
+
+    /// How many bootstrap peers this node can dial for downloads.
+    pub fn bootstrap_count(&self) -> usize {
+        self.bootstrap.len()
+    }
 }
 
 /// Start the ed3k node: load the identity, bind the listener on `ed3k.port`, and

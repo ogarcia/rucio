@@ -15,8 +15,8 @@ use crate::icons::{self, Icon};
 use crate::statusbar::StatusBar;
 use crate::types::{
     Category, DownloadDetailResponse, DownloadPiecesResponse, DownloadPriority, DownloadResponse,
-    DownloadState, NEUTRAL_CATEGORY_COLOR, PieceState, RenameDownloadRequest, contrast_text,
-    format_eta, format_size, format_speed, is_streamed_state,
+    DownloadState, Ed3kStatusResponse, NEUTRAL_CATEGORY_COLOR, PieceState, RenameDownloadRequest,
+    contrast_text, format_eta, format_size, format_speed, is_streamed_state,
 };
 
 // ── Filter ────────────────────────────────────────────────────────────────────
@@ -432,6 +432,33 @@ async fn post_link(url: &str, body: &serde_json::Value) -> LinkOutcome {
         }
         _ => LinkOutcome::Rejected,
     }
+}
+
+// ── ed3k ──────────────────────────────────────────────────────────────────────
+
+/// Fetch the ed3k node status. Returns `None` when ed3k is off — either the
+/// route is absent (non-ed3k build → 404) or the node isn't running.
+async fn api_ed3k_status() -> Option<Ed3kStatusResponse> {
+    let resp = gloo_net::http::Request::get(&crate::api::api("/api/v1/ed3k/status"))
+        .send()
+        .await
+        .ok()?;
+    if !resp.ok() {
+        return None;
+    }
+    let status = resp.json::<Ed3kStatusResponse>().await.ok()?;
+    status.enabled.then_some(status)
+}
+
+/// Start an ed3k download by BLAKE3 root. `true` on `202 Accepted`.
+async fn api_ed3k_download(root: &str) -> bool {
+    let body = serde_json::json!({ "root": root });
+    let Ok(req) =
+        gloo_net::http::Request::post(&crate::api::api("/api/v1/ed3k/download")).json(&body)
+    else {
+        return false;
+    };
+    matches!(req.send().await, Ok(resp) if resp.status() == 202)
 }
 
 // ── Tab ───────────────────────────────────────────────────────────────────────
@@ -1109,6 +1136,45 @@ fn AddModal(
     // Selected category id; None = "Auto / none" (let keyword auto-match decide).
     let selected_cat: RwSignal<Option<i64>> = RwSignal::new(None);
 
+    // ed3k (experimental): shown only when the ed3k node is running. A separate
+    // flow — a bare BLAKE3 root fetched from the ed3k network — whose result
+    // lands in shared files, not the downloads list, so it has its own control.
+    let ed3k: RwSignal<Option<Ed3kStatusResponse>> = RwSignal::new(None);
+    let ed3k_root = RwSignal::new(String::new());
+    let ed3k_busy = RwSignal::new(false);
+    // Feedback after a fetch attempt: (ok, message).
+    let ed3k_msg: RwSignal<Option<(bool, String)>> = RwSignal::new(None);
+    spawn_local(async move { ed3k.set(api_ed3k_status().await) });
+
+    let ed3k_submit = move || {
+        let root = ed3k_root.get().trim().to_string();
+        if root.len() != 64 || !root.chars().all(|c| c.is_ascii_hexdigit()) {
+            ed3k_msg.set(Some((
+                false,
+                t!("download.add_modal.ed3k_bad_root").to_string(),
+            )));
+            return;
+        }
+        ed3k_busy.set(true);
+        ed3k_msg.set(None);
+        spawn_local(async move {
+            let ok = api_ed3k_download(&root).await;
+            ed3k_busy.set(false);
+            if ok {
+                ed3k_root.set(String::new());
+                ed3k_msg.set(Some((
+                    true,
+                    t!("download.add_modal.ed3k_started").to_string(),
+                )));
+            } else {
+                ed3k_msg.set(Some((
+                    false,
+                    t!("download.add_modal.ed3k_failed").to_string(),
+                )));
+            }
+        });
+    };
+
     let submit = move || {
         let t = text.get();
         if t.trim().is_empty() {
@@ -1201,6 +1267,48 @@ fn AddModal(
                                     <option value=c.id.to_string()>{c.name.clone()}</option>
                                 </For>
                             </select>
+                        </div>
+                    </Show>
+                    <Show when=move || ed3k.get().is_some()>
+                        <div class="ed3k-add">
+                            <label class="config-label">{t!("download.add_modal.ed3k_title")}</label>
+                            <p class="modal-hint">{t!("download.add_modal.ed3k_hint")}</p>
+                            <div class="ed3k-add-row">
+                                <input
+                                    class="config-input"
+                                    placeholder=move || t!("download.add_modal.ed3k_placeholder").to_string()
+                                    prop:value=move || ed3k_root.get()
+                                    on:input=move |e| {
+                                        ed3k_root.set(event_target_value(&e));
+                                        ed3k_msg.set(None);
+                                    }
+                                    on:keydown=move |e| {
+                                        if e.key() == "Enter" {
+                                            ed3k_submit();
+                                        }
+                                    }
+                                />
+                                <button
+                                    class="btn-sm btn-primary"
+                                    disabled=move || ed3k_busy.get() || ed3k_root.get().trim().is_empty()
+                                    on:click=move |_| ed3k_submit()
+                                >
+                                    {move || if ed3k_busy.get() { t!("download.add_modal.ed3k_busy") } else { t!("download.add_modal.ed3k_btn") }}
+                                </button>
+                            </div>
+                            {move || ed3k_msg.get().map(|(ok, msg)| view! {
+                                <p class=if ok { "ok-msg" } else { "error-msg" }>{msg}</p>
+                            })}
+                            {move || ed3k.get().filter(|s| s.node_id.is_some()).map(|s| {
+                                let id = s.node_id.unwrap_or_default();
+                                let port = s.port.map(|p| p.to_string()).unwrap_or_default();
+                                view! {
+                                    <p class="ed3k-node">{t!("download.add_modal.ed3k_node", id = id)}</p>
+                                    <p class="ed3k-node">
+                                        {t!("download.add_modal.ed3k_listen", port = port, n = s.bootstrap_peers)}
+                                    </p>
+                                }
+                            })}
                         </div>
                     </Show>
                 </div>

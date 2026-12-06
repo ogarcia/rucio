@@ -1623,6 +1623,12 @@
             overflow-wrap: anywhere;
             max-height: 30vh; overflow-y: auto;
         }
+        /* ed3k (experimental) add section in the download modal. */
+        .ed3k-add { margin-top: 1rem; padding-top: 0.9rem; border-top: 1px solid var(--border); }
+        .ed3k-add-row { display: flex; gap: 0.5rem; align-items: center; margin-top: 0.4rem; }
+        .ed3k-add-row .config-input { flex: 1; font-family: var(--mono, monospace); }
+        .ed3k-node { margin: 0.4rem 0 0; font-size: 0.75rem; color: var(--text-3); overflow-wrap: anywhere; }
+        .ok-msg { color: var(--accent); font-size: 0.8125rem; margin: 0.4rem 0 0; }
     </style>
     <script>
         // Apply stored theme before first paint to prevent flash of wrong theme.

@@ -9,9 +9,42 @@
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::{Json, Router, routing};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::AppState;
+
+/// Response body for `GET /api/v1/ed3k/status`.
+#[derive(Serialize)]
+pub struct Ed3kStatus {
+    /// Whether the ed3k node is running (the `ed3k` feature is compiled in and
+    /// enabled at runtime). When false, the other fields are empty.
+    pub enabled: bool,
+    /// This node's 32-hex-character ed3k node ID, when running.
+    pub node_id: Option<String>,
+    /// The ed3k UDP port this node listens on, when running.
+    pub port: Option<u16>,
+    /// How many bootstrap peers are configured to dial for downloads.
+    pub bootstrap_peers: usize,
+}
+
+/// ed3k node status: whether the node is running, its ID and listening port.
+pub async fn status(State(state): State<AppState>) -> Json<Ed3kStatus> {
+    let resp = match state.ed3k.as_ref() {
+        Some(handle) => Ed3kStatus {
+            enabled: true,
+            node_id: Some(hex::encode(handle.node_id())),
+            port: Some(state.config.ed3k.port),
+            bootstrap_peers: handle.bootstrap_count(),
+        },
+        None => Ed3kStatus {
+            enabled: false,
+            node_id: None,
+            port: None,
+            bootstrap_peers: 0,
+        },
+    };
+    Json(resp)
+}
 
 /// Request body for `POST /api/v1/ed3k/download`.
 #[derive(Deserialize)]
@@ -73,7 +106,9 @@ pub async fn start_download(
 
 /// The ed3k routes, merged into the v1 API when the feature is on.
 pub fn router() -> Router<AppState> {
-    Router::new().route("/ed3k/download", routing::post(start_download))
+    Router::new()
+        .route("/ed3k/status", routing::get(status))
+        .route("/ed3k/download", routing::post(start_download))
 }
 
 #[cfg(test)]

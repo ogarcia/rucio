@@ -104,6 +104,20 @@ pub struct EmuleStatusResponse {
     pub inbound_connections: u64,
 }
 
+/// ed3k node status, from `GET /api/v1/ed3k/status`. The route only exists on
+/// builds with the `ed3k` feature, so a missing route (404) also means "off".
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct Ed3kStatusResponse {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub node_id: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub bootstrap_peers: usize,
+}
+
 // ── Shares ─────────────────────────────────────────────────────────────────
 
 /// Why a watched directory exists — drives the badge in the Shares tab.
