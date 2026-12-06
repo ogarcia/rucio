@@ -366,15 +366,51 @@ pub async fn download(conn: &Connection, root: blake3::Hash) -> Result<Vec<u8>, 
 /// Download the file named by `root` from `conn` as the downloader, writing each
 /// verified block to `sink` as it arrives (§12) and returning its size and name.
 /// Expects a slot at once (`rank = 0`); a queued answer is an error until queueing
-/// lands.
+/// lands. A convenience over [`open_download`] + [`FileDownload::fetch_blocks`] for
+/// the whole file; a multi-network download fetches only its reserved blocks.
 pub async fn download_to(
     conn: &Connection,
     root: blake3::Hash,
     sink: &mut impl BlockSink,
 ) -> Result<DownloadSummary, TransferError> {
+    let mut dl = open_download(conn, root).await?;
+    let all: Vec<u64> = (0..dl.block_count()).collect();
+    dl.fetch_blocks(&all, sink).await?;
+    let summary = DownloadSummary {
+        size: dl.size(),
+        name: dl.name().to_string(),
+    };
+    dl.finish().await?;
+    Ok(summary)
+}
+
+/// A file stream opened as the downloader with the §12.1/§12.4 handshake done — the
+/// status learned and the block chaining values fetched and checked against the
+/// root. The caller can then pull any subset of the file's 256 KiB blocks and have
+/// each verified against the root: this is what lets a multi-network download fetch
+/// only the blocks it reserved for ed3k, instead of the whole file.
+pub struct FileDownload {
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    root: blake3::Hash,
+    size: u64,
+    name: String,
+    /// One chaining value per block (§12.4); empty for a one-block file, whose
+    /// single block is verified against the root directly.
+    cvs: Vec<[u8; 32]>,
+}
+
+/// Open a file stream for `root` and complete the opening handshake: send the
+/// [`FileRequest`] (§12.1), read the [`FileStatus`] (expecting a granted slot,
+/// `rank = 0`), and fetch the full block chaining-value set (§12.4), checking it
+/// rebuilds the root. The returned [`FileDownload`] can then fetch the blocks it
+/// needs. A file of one block (or the empty file) carries no hash exchange.
+pub async fn open_download(
+    conn: &Connection,
+    root: blake3::Hash,
+) -> Result<FileDownload, TransferError> {
     let (mut send, mut recv) = conn.open_bi().await.map_err(FrameError::from)?;
 
-    // Open the stream with the file's root (§12.1).
     let request = FileRequest {
         root: root.as_bytes().to_vec(),
         ..Default::default()
@@ -396,8 +432,6 @@ pub async fn download_to(
     let name = status.name;
     let n = block_count(size);
 
-    // Learn and check the block chaining values (§12.4). A file of one block (or
-    // the empty file) carries no hash exchange; its root is the block's own hash.
     let cvs = if n >= 2 {
         let hr = HashRequest {
             first: 0,
@@ -421,69 +455,117 @@ pub async fn download_to(
         Vec::new()
     };
 
-    // Pull every block, at most MAX_OUTSTANDING ranges per request (§12.2).
-    let mut next = 0u64;
-    while next < n {
-        let batch = (n - next).min(MAX_OUTSTANDING);
-        let mut offset = Vec::with_capacity(batch as usize);
-        let mut length = Vec::with_capacity(batch as usize);
-        for k in next..next + batch {
-            let off = k * BLOCK_LEN as u64;
-            offset.push(off);
-            length.push((size - off).min(BLOCK_LEN as u64) as u32);
-        }
-        let br = BlockRequest {
-            offset,
-            length,
-            raw: false,
-        };
-        write_frame(&mut send, msg_type::BLOCK_REQUEST, &br.encode_to_vec()).await?;
+    Ok(FileDownload {
+        send,
+        recv,
+        root,
+        size,
+        name,
+        cvs,
+    })
+}
 
-        for _ in 0..batch {
-            let frame = read_frame(&mut recv).await?;
-            if frame.type_num != msg_type::BLOCK {
-                return Err(TransferError::UnexpectedType(frame.type_num));
-            }
-            let header = Block::decode(frame.body.as_slice())?;
-            // A block and its decompressed form are each at most 256 KiB (§12.3);
-            // reject anything larger before allocating for it.
-            if header.size as usize > BLOCK_LEN || header.plain as usize > BLOCK_LEN {
-                return Err(TransferError::Malformed);
-            }
-            let mut wire = vec![0u8; header.size as usize];
-            recv.read_exact(&mut wire).await.map_err(FrameError::from)?;
-            let data = if header.plain == 0 {
-                wire // raw file bytes
-            } else {
-                // Compressed: the bytes decompress to exactly `plain` (§12.3).
-                let plain = header.plain as usize;
-                let out = crate::compress::decompress(&wire, plain)?;
-                if out.len() != plain {
-                    return Err(TransferError::Malformed);
-                }
-                out
-            };
-
-            let index = header.offset / BLOCK_LEN as u64;
-            let ok = if n == 1 {
-                hashes::root(&data) == root
-            } else {
-                cvs.get(index as usize)
-                    .is_some_and(|cv| hashes::block_cv(index, &data) == *cv)
-            };
-            if !ok {
-                return Err(TransferError::BadBlock(header.offset));
-            }
-            if header.offset + data.len() as u64 > size {
-                return Err(TransferError::Malformed);
-            }
-            sink.put(header.offset, &data)?;
-        }
-        next += batch;
+impl FileDownload {
+    /// The file's size in bytes, from its [`FileStatus`].
+    pub fn size(&self) -> u64 {
+        self.size
     }
 
-    send.finish().map_err(FrameError::from)?;
-    Ok(DownloadSummary { size, name })
+    /// The name the uploader advertised (untrusted — sanitise before use as a path).
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Number of 256 KiB blocks in the file.
+    pub fn block_count(&self) -> u64 {
+        block_count(self.size)
+    }
+
+    /// Fetch the given 256 KiB block indices (each `< block_count`), verify every
+    /// returned [`Block`] against the root (§12.4 — the chaining value is bound to
+    /// the block's offset, so a block cannot pass at the wrong place), and write it
+    /// to `sink` at its offset. Requests at most [`MAX_OUTSTANDING`] ranges at a
+    /// time (§12.2). Blocks may be zstd-compressed (§12.3).
+    pub async fn fetch_blocks(
+        &mut self,
+        blocks: &[u64],
+        sink: &mut impl BlockSink,
+    ) -> Result<(), TransferError> {
+        let n = self.block_count();
+        let mut i = 0;
+        while i < blocks.len() {
+            let batch = &blocks[i..(i + MAX_OUTSTANDING as usize).min(blocks.len())];
+            let mut offset = Vec::with_capacity(batch.len());
+            let mut length = Vec::with_capacity(batch.len());
+            for &idx in batch {
+                if idx >= n {
+                    return Err(TransferError::Malformed);
+                }
+                let off = idx * BLOCK_LEN as u64;
+                offset.push(off);
+                length.push((self.size - off).min(BLOCK_LEN as u64) as u32);
+            }
+            let br = BlockRequest {
+                offset,
+                length,
+                raw: false,
+            };
+            write_frame(&mut self.send, msg_type::BLOCK_REQUEST, &br.encode_to_vec()).await?;
+
+            for _ in 0..batch.len() {
+                let frame = read_frame(&mut self.recv).await?;
+                if frame.type_num != msg_type::BLOCK {
+                    return Err(TransferError::UnexpectedType(frame.type_num));
+                }
+                let header = Block::decode(frame.body.as_slice())?;
+                // A block and its decompressed form are each at most 256 KiB
+                // (§12.3); reject anything larger before allocating for it.
+                if header.size as usize > BLOCK_LEN || header.plain as usize > BLOCK_LEN {
+                    return Err(TransferError::Malformed);
+                }
+                let mut wire = vec![0u8; header.size as usize];
+                self.recv
+                    .read_exact(&mut wire)
+                    .await
+                    .map_err(FrameError::from)?;
+                let data = if header.plain == 0 {
+                    wire // raw file bytes
+                } else {
+                    // Compressed: the bytes decompress to exactly `plain` (§12.3).
+                    let plain = header.plain as usize;
+                    let out = crate::compress::decompress(&wire, plain)?;
+                    if out.len() != plain {
+                        return Err(TransferError::Malformed);
+                    }
+                    out
+                };
+
+                let index = header.offset / BLOCK_LEN as u64;
+                let ok = if n == 1 {
+                    hashes::root(&data) == self.root
+                } else {
+                    self.cvs
+                        .get(index as usize)
+                        .is_some_and(|cv| hashes::block_cv(index, &data) == *cv)
+                };
+                if !ok {
+                    return Err(TransferError::BadBlock(header.offset));
+                }
+                if header.offset + data.len() as u64 > self.size {
+                    return Err(TransferError::Malformed);
+                }
+                sink.put(header.offset, &data)?;
+            }
+            i += batch.len();
+        }
+        Ok(())
+    }
+
+    /// Close the stream once no more blocks are needed.
+    pub async fn finish(mut self) -> Result<(), TransferError> {
+        self.send.finish().map_err(FrameError::from)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -517,6 +599,34 @@ mod tests {
 
     async fn round_trip(len: usize) {
         round_trip_data(content(len)).await;
+    }
+
+    #[tokio::test]
+    async fn fetches_a_subset_of_blocks() {
+        // A multi-network download pulls only the blocks it reserved for ed3k:
+        // open the stream once, fetch blocks 0 and 2, and leave block 1 a hole.
+        let data = content(660_000); // 3 blocks: 0, 1, and a ragged 2
+        let expected = data.clone();
+        let pair = connected_pair().await;
+        let file = ServedFile::new(data, "subset.bin");
+        let root = file.root();
+
+        let server_conn = pair.server_conn.clone();
+        let server = tokio::spawn(async move { serve(&server_conn, &file).await });
+
+        let mut dl = open_download(&pair.client_conn, root).await.unwrap();
+        assert_eq!(dl.block_count(), 3);
+        let mut sink = VecSink::default();
+        dl.fetch_blocks(&[0, 2], &mut sink).await.unwrap();
+        dl.finish().await.unwrap();
+        server.await.unwrap().unwrap();
+
+        let bl = BLOCK_LEN;
+        // Block 0 and the ragged block 2 are present and verified…
+        assert_eq!(&sink.buf[..bl], &expected[..bl]);
+        assert_eq!(&sink.buf[2 * bl..], &expected[2 * bl..]);
+        // …while block 1 was never requested, so it stays a hole.
+        assert!(sink.buf[bl..2 * bl].iter().all(|&b| b == 0));
     }
 
     #[tokio::test]

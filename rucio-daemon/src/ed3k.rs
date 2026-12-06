@@ -29,6 +29,7 @@ use rucio_ed3k::transport;
 use crate::config::Config;
 use crate::db::{self, Db};
 use crate::metrics::Metrics;
+use crate::transfer::Ed3kPartContext;
 
 /// Live traffic accounting for the ed3k network. Every byte and chunk is recorded
 /// into both the global session metrics (so the daemon's combined totals include
@@ -354,6 +355,97 @@ async fn dial_and_download(
     Ok(summary)
 }
 
+/// A [`BlockSink`] writing verified blocks into an existing shared `.part` at their
+/// offsets, without truncating it: the file is pre-sized and the Rucio engine writes
+/// its own (disjoint) regions in parallel.
+struct SharedPartSink<'a> {
+    file: &'a mut std::fs::File,
+    metrics: &'a Ed3kMetrics,
+}
+
+impl BlockSink for SharedPartSink<'_> {
+    fn put(&mut self, offset: u64, bytes: &[u8]) -> std::io::Result<()> {
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.write_all(bytes)?;
+        self.metrics.record_download(bytes.len() as u64);
+        Ok(())
+    }
+}
+
+/// The 256 KiB block indices a transfer chunk covers, clamped to the file. Chunk
+/// and block sizes are both powers of two with the chunk a multiple of the block,
+/// so the ranges line up and a chunk maps to a whole run of blocks.
+fn chunk_blocks(chunk_idx: u32, chunk_size: u32, total_size: u64) -> Vec<u64> {
+    let bl = rucio_ed3k::hashes::BLOCK_LEN as u64;
+    let start = chunk_idx as u64 * chunk_size as u64;
+    let end = (start + chunk_size as u64).min(total_size);
+    (start / bl..end.div_ceil(bl)).collect()
+}
+
+/// Fetch the reserved transfer `chunks` of `root` from one ed3k `peer` into the
+/// shared `.part`, pulling each chunk's 256 KiB blocks and verifying them against
+/// the root (§12.4). Returns the chunks fully written, in order — the caller folds
+/// those into the download and re-queues the rest. Dials the peer and opens one
+/// file stream (fetching the chaining values once), then fetches chunk by chunk so
+/// a mid-stream failure still banks what already arrived.
+pub async fn fetch_reserved_chunks(
+    handle: &Ed3kHandle,
+    peer: &BootstrapPeer,
+    root: blake3::Hash,
+    ctx: &Ed3kPartContext,
+    chunks: &[u32],
+) -> Result<Vec<u32>> {
+    let _active = ActiveGuard::new(&handle.metrics.active_downloads);
+
+    let udp = UdpSocket::bind("0.0.0.0:0").await?;
+    let endpoint = transport::dialer(udp, obf_id(&peer.node_id))?;
+    let conn = transport::connect(&endpoint, &handle.key, peer.addr).await?;
+
+    // The peer that answered must be the one we dialed (§4.1).
+    let presented = peer_node_id(&conn).context("peer presented no usable identity")?;
+    if presented != peer.node_id {
+        anyhow::bail!("ed3k peer node ID mismatch at {}", peer.addr);
+    }
+
+    let mut dl = transfer::open_download(&conn, root).await?;
+    if dl.size() != ctx.total_size {
+        anyhow::bail!(
+            "ed3k peer reports size {} for {}, expected {}",
+            dl.size(),
+            root.to_hex(),
+            ctx.total_size
+        );
+    }
+
+    // Open the shared `.part` without truncating: Rucio pre-sized it and writes
+    // its own regions; ed3k only fills the (disjoint) reserved chunks.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&ctx.part_path)?;
+    let mut done = Vec::new();
+    for &chunk in chunks {
+        let blocks = chunk_blocks(chunk, ctx.chunk_size, ctx.total_size);
+        let mut sink = SharedPartSink {
+            file: &mut file,
+            metrics: &handle.metrics,
+        };
+        match dl.fetch_blocks(&blocks, &mut sink).await {
+            Ok(()) => {
+                // Flush before reporting: a chunk marked done in the DB is trusted
+                // on resume without re-reading its bytes.
+                file.flush().ok();
+                done.push(chunk);
+            }
+            Err(e) => {
+                debug!(peer = %peer.addr, chunk, error = %e, "ed3k chunk fetch failed");
+                break;
+            }
+        }
+    }
+    dl.finish().await.ok();
+    Ok(done)
+}
+
 /// The 16-byte ed3k node ID of a connected peer, from the raw Ed25519 key it
 /// presented in the TLS handshake (RFC 7250).
 fn peer_node_id(conn: &quinn::Connection) -> Option<[u8; 16]> {
@@ -397,5 +489,23 @@ mod tests {
         assert_eq!(safe_name("../../secret").as_deref(), Some("secret"));
         assert!(safe_name("").is_none());
         assert!(safe_name("..").is_none());
+    }
+
+    #[test]
+    fn chunk_blocks_maps_transfer_chunks_to_256k_blocks() {
+        let mib = 1024 * 1024u32;
+        let chunk = 4 * mib; // Rucio transfer chunk = 16 ed3k blocks
+        // A full interior chunk covers its 16 aligned 256 KiB blocks.
+        assert_eq!(
+            chunk_blocks(0, chunk, 100 * mib as u64),
+            (0..16).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            chunk_blocks(2, chunk, 100 * mib as u64),
+            (32..48).collect::<Vec<_>>()
+        );
+        // The last, ragged chunk is clamped to the file's final (partial) block.
+        let total = 9 * mib as u64 + 1; // chunk 2 holds 1 MiB + 1 byte
+        assert_eq!(chunk_blocks(2, chunk, total), (32..37).collect::<Vec<_>>());
     }
 }
