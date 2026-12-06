@@ -22,4 +22,5 @@ pub mod identity;
 pub mod message;
 pub mod obfs;
 pub mod tls;
+pub mod transfer;
 pub mod transport;

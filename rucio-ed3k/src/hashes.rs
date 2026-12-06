@@ -16,7 +16,7 @@
 //! last node is carried up unchanged. Every parent below the root is a non-root
 //! (chaining-value) node; only the single top node is finalised as the root.
 
-use blake3::hazmat::{HasherExt, Mode, merge_subtrees_non_root};
+use blake3::hazmat::{HasherExt, Mode, merge_subtrees_non_root, merge_subtrees_root};
 
 /// ed3k block size (§7.2): 256 KiB = `2^8` BLAKE3 chunks of 1 KiB.
 pub const BLOCK_LEN: usize = 256 * 1024;
@@ -106,6 +106,44 @@ pub fn hash_proof(levels: &[Vec<[u8; 32]>], first: u64, count: u64) -> Vec<[u8; 
     proof
 }
 
+/// Reconstruct the file root from the complete list of block chaining values
+/// (§12.4, receiver side) — the inverse of [`block_cvs`] plus the tree. A
+/// downloader that fetched every block's chaining value (a `HashRequest` with an
+/// empty `proof`) checks the set against the file's known root with this, then
+/// trusts each block's data by comparing its own [`block_cv`] to the matching
+/// entry. `cvs` must hold at least two blocks: a file of one block (or fewer)
+/// needs no hash exchange, its root being the plain block hash ([`root`]).
+pub fn root_from_block_cvs(cvs: &[[u8; 32]]) -> blake3::Hash {
+    assert!(cvs.len() >= 2, "a file of one block needs no hash exchange");
+    let split = largest_pow2_below(cvs.len());
+    let left = subtree_cv(&cvs[..split]);
+    let right = subtree_cv(&cvs[split..]);
+    merge_subtrees_root(&left, &right, Mode::Hash)
+}
+
+/// The chaining value of the BLAKE3 subtree covering `cvs` (a left-balanced tree:
+/// the left child is the largest power-of-two prefix). A single node is its own
+/// chaining value.
+fn subtree_cv(cvs: &[[u8; 32]]) -> [u8; 32] {
+    if cvs.len() == 1 {
+        return cvs[0];
+    }
+    let split = largest_pow2_below(cvs.len());
+    let left = subtree_cv(&cvs[..split]);
+    let right = subtree_cv(&cvs[split..]);
+    merge_subtrees_non_root(&left, &right, Mode::Hash)
+}
+
+/// The largest power of two strictly less than `n` (for `n >= 2`): the leaf count
+/// of a BLAKE3 subtree's left child.
+fn largest_pow2_below(n: usize) -> usize {
+    let mut p = 1;
+    while p < n {
+        p <<= 1;
+    }
+    p >> 1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,6 +186,10 @@ mod tests {
         let levels = tree_levels(&cvs);
         let proof = hash_proof(&levels, 1, 3);
         assert_eq!(proof, vec![cv(expected[0]), cv(expected[4])]);
+
+        // Receiver side: the full chaining-value set rebuilds the very root a
+        // downloader checks against (§12.4).
+        assert_eq!(root_from_block_cvs(&cvs), root(&data));
     }
 
     // "Other sizes" in the same vector file.
@@ -176,5 +218,6 @@ mod tests {
             root(&data).to_hex().as_str(),
             "fad1c29152879b677f8ca0b2f7cae5a934bc0ebfb5ee642095723f09e5caa752"
         );
+        assert_eq!(root_from_block_cvs(&cvs), root(&data));
     }
 }
