@@ -701,4 +701,83 @@ mod tests {
         let total = 9 * mib as u64 + 1; // chunk 2 holds 1 MiB + 1 byte
         assert_eq!(chunk_blocks(2, chunk, total), (32..37).collect::<Vec<_>>());
     }
+
+    /// Spin up a real ed3k node serving `file` on a fresh obfuscated-QUIC listener,
+    /// accepting one connection. Returns the listen address, the server node ID, and
+    /// the join handle (held so the endpoint stays open for the download's lifetime).
+    async fn serve_one(file: ServedFile) -> (SocketAddr, [u8; 16], tokio::task::JoinHandle<()>) {
+        let key = NodeKey::generate().unwrap();
+        let node_id = key.node_id();
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        let endpoint = transport::listener(&key, udp).unwrap();
+        let task = tokio::spawn(async move {
+            let incoming = endpoint.accept().await.expect("no inbound connection");
+            let conn = incoming.await.expect("handshake failed");
+            transfer::serve(&conn, &file).await.expect("serve failed");
+            // Hold the endpoint open until the transfer completes.
+            drop(endpoint);
+        });
+        (addr, node_id, task)
+    }
+
+    /// Build a client-side [`Ed3kHandle`] whose only bootstrap peer is `addr`/`node_id`.
+    /// Its own listener exists only to satisfy the struct; `fetch_reserved` dials out
+    /// on a fresh socket per attempt and never uses it.
+    async fn test_handle(addr: SocketAddr, node_id: [u8; 16]) -> Ed3kHandle {
+        let key = NodeKey::generate().unwrap();
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = transport::listener(&key, udp).unwrap();
+        let metrics = Ed3kMetrics::new(Arc::new(Metrics::default()), Arc::new(Metrics::default()));
+        Ed3kHandle {
+            key: Arc::new(key),
+            bootstrap: vec![BootstrapPeer { node_id, addr }],
+            metrics,
+            _endpoint: endpoint,
+        }
+    }
+
+    /// End-to-end over the real obfuscated-QUIC transport: a bootstrap peer serves a
+    /// 3-block file, and `fetch_reserved` pulls only the chunks reserved for ed3k
+    /// ([0] and [2]) into the shared `.part`, verifying each 256 KiB block against the
+    /// root (§12.4), while the unreserved chunk's region stays a hole for Rucio.
+    #[tokio::test]
+    async fn fetch_reserved_pulls_chunks_over_real_transport() {
+        // 660_000 bytes = blocks 0, 1 and a ragged 2; chunk size = one 256 KiB block,
+        // so transfer chunk k maps exactly to block k.
+        let data: Vec<u8> = (0..660_000usize)
+            .map(|i| (i.wrapping_mul(131) ^ (i >> 3)) as u8)
+            .collect();
+        let total_size = data.len() as u64;
+        let chunk_size = rucio_ed3k::hashes::BLOCK_LEN as u32; // 256 KiB
+        let bl = chunk_size as usize;
+
+        let file = ServedFile::new(data.clone(), "e2e.bin");
+        let root = file.root();
+        let (addr, node_id, server) = serve_one(file).await;
+        let handle = test_handle(addr, node_id).await;
+
+        // Rucio pre-sizes the `.part`; ed3k writes its reserved regions into it.
+        let mut part_path = std::env::temp_dir();
+        part_path.push(format!("rucio-ed3k-e2e-{}.part", std::process::id()));
+        std::fs::write(&part_path, vec![0u8; data.len()]).unwrap();
+        let ctx = Ed3kPartContext {
+            part_path: part_path.clone(),
+            total_size,
+            chunk_size,
+        };
+
+        // Reserve chunks 0 and 2 for ed3k; leave chunk 1 to Rucio.
+        let done = fetch_reserved(&handle, root, &ctx, &[0, 2]).await;
+        server.await.unwrap();
+        assert_eq!(done, vec![0, 2]);
+
+        let got = std::fs::read(&part_path).unwrap();
+        std::fs::remove_file(&part_path).ok();
+        // Chunk 0 and the ragged chunk 2 arrived, byte-exact and root-verified…
+        assert_eq!(&got[..bl], &data[..bl]);
+        assert_eq!(&got[2 * bl..], &data[2 * bl..]);
+        // …while chunk 1 was never reserved for ed3k, so its region stays a hole.
+        assert!(got[bl..2 * bl].iter().all(|&b| b == 0));
+    }
 }
