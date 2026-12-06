@@ -219,22 +219,59 @@ impl BlockSink for VecSink {
     }
 }
 
-/// Serve one file stream as the uploader: accept the exchange, answer the opening
-/// [`FileRequest`], then satisfy the downloader's hash and block requests until it
-/// closes the stream. Grants the slot at once (`rank = 0`); no queue (§12.5).
-pub async fn serve(conn: &Connection, file: &ServedFile) -> Result<(), TransferError> {
-    let (mut send, mut recv) = conn.accept_bi().await.map_err(FrameError::from)?;
-
-    // The opening FileRequest names the file (§12.1).
+/// Accept a file stream and read its opening [`FileRequest`] (§12.1), returning the
+/// stream halves and the requested root. A listener serving many files resolves the
+/// root (e.g. against its share table), then calls [`serve_file`] or, when it does
+/// not hold the file, [`reject_not_found`].
+pub async fn accept_request(
+    conn: &Connection,
+) -> Result<(quinn::SendStream, quinn::RecvStream, blake3::Hash), TransferError> {
+    let (send, mut recv) = conn.accept_bi().await.map_err(FrameError::from)?;
     let frame = read_frame(&mut recv).await?;
     if frame.type_num != msg_type::FILE_REQUEST {
         return Err(TransferError::UnexpectedType(frame.type_num));
     }
     let req = FileRequest::decode(frame.body.as_slice())?;
-    if req.root != file.root.as_bytes() {
+    let root: [u8; 32] = req
+        .root
+        .as_slice()
+        .try_into()
+        .map_err(|_| TransferError::Malformed)?;
+    Ok((send, recv, blake3::Hash::from_bytes(root)))
+}
+
+/// Tell the downloader the file is not shared here and close the stream (§12.1).
+pub async fn reject_not_found(mut send: quinn::SendStream) -> Result<(), TransferError> {
+    let err = crate::message::Error {
+        code: crate::message::ErrorCode::NotFound as i32,
+        retry_after: 0,
+    };
+    write_frame(&mut send, msg_type::ERROR, &err.encode_to_vec()).await?;
+    send.finish().map_err(FrameError::from)?;
+    Ok(())
+}
+
+/// Serve one file stream as the uploader: accept the exchange, answer the opening
+/// [`FileRequest`], then satisfy the downloader's hash and block requests until it
+/// closes the stream. Grants the slot at once (`rank = 0`); no queue (§12.5). A
+/// convenience over [`accept_request`] + [`serve_file`] when the file is known.
+pub async fn serve(conn: &Connection, file: &ServedFile) -> Result<(), TransferError> {
+    let (send, recv, root) = accept_request(conn).await?;
+    if root != file.root {
+        reject_not_found(send).await?;
         return Err(TransferError::NotFound);
     }
+    serve_file(send, recv, file).await
+}
 
+/// Serve `file` on an already-accepted stream whose opening [`FileRequest`] has been
+/// read (see [`accept_request`]): answer the [`FileStatus`] and satisfy the
+/// downloader's hash and block requests until it closes the stream.
+pub async fn serve_file(
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    file: &ServedFile,
+) -> Result<(), TransferError> {
     // A full FileStatus: complete (empty `have`), slot granted (`rank = 0`).
     let status = FileStatus {
         size: file.size,
