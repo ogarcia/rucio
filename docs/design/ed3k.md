@@ -173,9 +173,30 @@ block boundaries, self-verifying BLAKE3 slices, progress tracked as a 256 KiB
 byte-range set). Rucio and ed3k share one file identity, so a file can arrive part
 from Rucio, part from ed3k.
 
-**Phased plan for B:** (1) recognise ed3k-capable sources in the eMule worker; (2)
-add them as a source type to the per-root download job; (3) a real multi-network
-download of one file.
+**Phased plan for B and status:**
+
+- **B.1 — coordinator (done).** One download keyed by its BLAKE3 root, fed into a
+  shared `.part` by both networks. A transfer chunk is reserved whole by one
+  network; ed3k verifies its 256 KiB blocks against the root (§12.4, offset-bound),
+  so a reported chunk folds into the same `done` set as Rucio's. finalize
+  regenerates the 1 MiB share outboard from the completed file (a whole-file root
+  check) whenever ed3k contributed.
+- **B.2 — ranged fetch (done).** `FileDownload`/`fetch_blocks` in `rucio-ed3k`
+  pulls only the reserved blocks (not the whole file); the daemon's
+  `fetch_reserved_chunks` fills them into the shared `.part` through a
+  non-truncating sink, returning the chunks it banked.
+- **B.3 — loop wiring (done).** A periodic round offers each active download's
+  queued chunks to the ed3k network off the loop; outcomes fold back in, the rest
+  return to the Rucio queue. In-flight + cooldown guards keep a sourceless file
+  from churning its queue. **Sources are the configured bootstrap peers for now.**
+- **B.4 — §14 eD2K-bridge sources (todo).** Recognise ed3k-capable peers among the
+  eD2K sources the eMule bridge already finds (§14.2 derived user hash), derive
+  their ed3k endpoint (§14.1), and feed those as per-file sources in place of the
+  blind bootstrap-peer probe.
+
+So the multi-network *machinery* works end to end today against a known ed3k peer;
+what remains for real-world reach is the §14 discovery that finds, per file, which
+eD2K peers also speak ed3k.
 
 This section is the basis for the go/no-go note to the spec author: we are not
 diving into an empty pool. The file-exchange core is done and reviewable; the
