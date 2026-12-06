@@ -14,12 +14,19 @@ path = "src/main.rs"
 [features]
 default = []
 emule-compat = ["dep:rucio-emule"]
+ed3k         = ["dep:rucio-ed3k", "dep:quinn"]
 web-ui       = ["dep:rust-embed"]
 
 [dependencies]
 rucio-core          = { path = "../rucio-core" }
 rucio-net           = { path = "../rucio-net" }
 rucio-emule         = { path = "../rucio-emule", optional = true }
+# ed3k interop (eD2K/Kad successor over obfuscated QUIC); its own network, gated
+# behind the `ed3k` feature and the runtime `ed3k.enabled` flag.
+rucio-ed3k          = { path = "../rucio-ed3k", optional = true }
+# The ed3k node drives the quinn endpoint directly (accept loop); only pulled in
+# with the `ed3k` feature (quinn is already in the tree via libp2p-quic).
+quinn               = { workspace = true, optional = true }
 # Used for the eMule nodes.dat download and for outbound notification webhooks,
 # so it is non-optional (not gated behind emule-compat). Uses rustls with no
 # bundled provider; the process-default ring provider (installed at startup)

@@ -17,6 +17,8 @@ pub struct Config {
     #[serde(default)]
     pub emule: EmuleConfig,
     #[serde(default)]
+    pub ed3k: Ed3kConfig,
+    #[serde(default)]
     pub notifications: NotificationConfig,
     #[serde(default)]
     pub downloads: DownloadsConfig,
@@ -434,6 +436,60 @@ impl EmuleConfig {
     }
 }
 
+/// ed3k interoperability — the modern eD2K/Kad successor over obfuscated QUIC.
+///
+/// ed3k is its own network: its own persistent Ed25519 node key, its own peers and
+/// its own credits, entirely separate from eMule's — enabling it never touches the
+/// eMule identity. Only meaningful when the `ed3k` feature is compiled in.
+///
+/// Discovery in this version is by configured bootstrap peers (the standard DHT
+/// cold-start): a node connects to the peers in [`bootstrap`](Ed3kConfig::bootstrap)
+/// and downloads a file from whichever of them shares it. The §14 eMule-discovery
+/// bridge and a full ed3k Kad come later.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Ed3kConfig {
+    /// Enable the ed3k subsystem at runtime. Off by default: a node opts in to
+    /// speaking ed3k. Override via `RUCIOD_ED3K_ENABLED`.
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// UDP port the ed3k node listens on (its own port, unrelated to eMule's).
+    /// Must be reachable for peers to connect. When running in a container, map it
+    /// with `-p 4663:4663/udp`. Default: 4663. Override via `RUCIOD_ED3K_PORT`.
+    #[serde(default = "Ed3kConfig::default_port")]
+    pub port: u16,
+
+    /// Path to the persistent ed3k node key (Ed25519, PKCS#8). Defaults next to the
+    /// other identities (`ed3k_identity.key` in the config dir). Override via
+    /// `RUCIOD_ED3K_IDENTITY_PATH`.
+    #[serde(default = "default_ed3k_identity_path")]
+    pub identity_path: PathBuf,
+
+    /// Bootstrap peers to connect to at startup, each `<32-hex-node-id>@<host:port>`
+    /// (the node ID is needed to key the obfuscation, §4.3). A node discovers and
+    /// downloads files from the peers it reaches this way. Override via
+    /// `RUCIOD_ED3K_BOOTSTRAP` (comma-separated).
+    #[serde(default)]
+    pub bootstrap: Vec<String>,
+}
+
+impl Ed3kConfig {
+    fn default_port() -> u16 {
+        4663
+    }
+}
+
+impl Default for Ed3kConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: Self::default_port(),
+            identity_path: default_ed3k_identity_path(),
+            bootstrap: Vec::new(),
+        }
+    }
+}
+
 impl Default for EmuleConfig {
     fn default() -> Self {
         Self {
@@ -635,6 +691,12 @@ fn xdg_download_dir(home: &std::path::Path) -> Option<PathBuf> {
 /// (portable mode) through `default_config_dir`.
 fn default_emule_identity_path() -> PathBuf {
     default_config_dir().join("emule_identity.key")
+}
+
+/// Default path for the ed3k node key: `ed3k_identity.key` in the same config dir
+/// as the other identities. Honours `RUCIOD_BASE_DIR` through `default_config_dir`.
+fn default_ed3k_identity_path() -> PathBuf {
+    default_config_dir().join("ed3k_identity.key")
 }
 
 fn default_emule_temp_dir() -> PathBuf {
@@ -925,6 +987,32 @@ impl Config {
             && let Ok(ip) = v.parse::<std::net::Ipv4Addr>()
         {
             self.emule.external_ip = Some(ip);
+        }
+        if let Ok(v) = std::env::var("RUCIOD_ED3K_ENABLED")
+            && !v.is_empty()
+        {
+            self.ed3k.enabled = !matches!(v.to_lowercase().as_str(), "false" | "0" | "no" | "off");
+        }
+        if let Ok(v) = std::env::var("RUCIOD_ED3K_PORT")
+            && !v.is_empty()
+            && let Ok(n) = v.parse::<u16>()
+            && n > 0
+        {
+            self.ed3k.port = n;
+        }
+        if let Ok(v) = std::env::var("RUCIOD_ED3K_IDENTITY_PATH")
+            && !v.is_empty()
+        {
+            self.ed3k.identity_path = PathBuf::from(v);
+        }
+        if let Ok(v) = std::env::var("RUCIOD_ED3K_BOOTSTRAP")
+            && !v.trim().is_empty()
+        {
+            self.ed3k.bootstrap = v
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
         }
         if let Ok(v) = std::env::var("RUCIOD_EMULE_NICK")
             && !v.trim().is_empty()

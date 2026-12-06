@@ -4,6 +4,11 @@ pub mod db;
 
 pub mod ed2k_index;
 
+#[cfg(feature = "ed3k")]
+pub mod ed3k;
+#[cfg(feature = "ed3k")]
+pub mod ed3k_identity;
+
 pub mod emule;
 #[cfg(feature = "emule-compat")]
 pub mod emule_identity;
