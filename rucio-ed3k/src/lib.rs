@@ -16,8 +16,10 @@
 //!
 //! Section numbers (§) refer to ed3k's `Protocol.md`.
 
+pub mod frame;
 pub mod hashes;
 pub mod identity;
+pub mod message;
 pub mod obfs;
 pub mod tls;
 pub mod transport;

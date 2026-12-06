@@ -103,6 +103,9 @@ rustls      = { version = "0.23", default-features = false, features = ["ring"] 
 ring        = "0.17"
 # QUIC for the ed3k transport (reused from libp2p's tree, same versions)
 quinn       = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+# protobuf for the ed3k message set (reused from the tree; no protoc/codegen,
+# messages are hand-annotated structs)
+prost       = "0.14"
 
 # error handling
 thiserror   = "2"

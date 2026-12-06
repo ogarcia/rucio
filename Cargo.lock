@@ -6316,9 +6316,11 @@ version = "0.51.0-dev"
 dependencies = [
  "blake3",
  "hex",
+ "prost",
  "quinn",
  "ring",
  "rustls",
+ "thiserror 2.0.21",
  "tokio",
 ]
 

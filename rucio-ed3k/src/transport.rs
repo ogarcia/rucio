@@ -208,13 +208,80 @@ pub fn quic_client_config(key: &NodeKey) -> Result<quinn::ClientConfig, rustls::
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod testsupport {
     use super::*;
     use crate::identity::obf_id;
     use crate::tls::{ALPN, peer_public_key};
 
+    /// Two connected ed3k endpoints, kept alive by holding their endpoints.
+    pub(crate) struct Pair {
+        pub(crate) client_conn: quinn::Connection,
+        pub(crate) server_conn: quinn::Connection,
+        pub(crate) server_key: NodeKey,
+        pub(crate) client_key: NodeKey,
+        _client: quinn::Endpoint,
+        _server: quinn::Endpoint,
+    }
+
+    /// Stand up two endpoints over obfuscated sockets and connect them.
+    pub(crate) async fn connected_pair() -> Pair {
+        let server_key = NodeKey::generate().unwrap();
+        let client_key = NodeKey::generate().unwrap();
+        let server_nid = server_key.node_id();
+
+        let server_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            Some(quic_server_config(&server_key).unwrap()),
+            Arc::new(ObfsSocket::acceptor(
+                server_udp,
+                Vec::new(),
+                obf_id(&server_nid),
+            )),
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+        let server_addr = server.local_addr().unwrap();
+
+        let client_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            None,
+            Arc::new(ObfsSocket::initiator(
+                client_udp,
+                Vec::new(),
+                obf_id(&server_nid),
+            )),
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+
+        let accept_ep = server.clone();
+        let accept = tokio::spawn(async move { accept_ep.accept().await.unwrap().await.unwrap() });
+
+        let client_conn = client
+            .connect_with(
+                quic_client_config(&client_key).unwrap(),
+                server_addr,
+                "ed3k",
+            )
+            .unwrap()
+            .await
+            .unwrap();
+        let server_conn = accept.await.unwrap();
+
+        Pair {
+            client_conn,
+            server_conn,
+            server_key,
+            client_key,
+            _client: client,
+            _server: server,
+        }
+    }
+
     /// A node ID learned from a quinn connection's peer identity (the raw key).
-    fn peer_node_id(conn: &quinn::Connection) -> [u8; 16] {
+    pub(crate) fn peer_node_id(conn: &quinn::Connection) -> [u8; 16] {
         let certs = conn
             .peer_identity()
             .expect("peer presented an identity")
@@ -224,7 +291,7 @@ mod tests {
         crate::identity::node_id(&key)
     }
 
-    fn alpn(conn: &quinn::Connection) -> Vec<u8> {
+    pub(crate) fn alpn(conn: &quinn::Connection) -> Vec<u8> {
         conn.handshake_data()
             .unwrap()
             .downcast::<quinn::crypto::rustls::HandshakeData>()
@@ -235,56 +302,14 @@ mod tests {
 
     #[tokio::test]
     async fn two_nodes_connect_over_obfuscated_quic() {
-        let server_key = NodeKey::generate().unwrap();
-        let client_key = NodeKey::generate().unwrap();
-        let server_nid = server_key.node_id();
-        let client_nid = client_key.node_id();
+        let pair = connected_pair().await;
 
-        // Server endpoint over an acceptor obfuscated socket.
-        let server_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let server_sock = ObfsSocket::acceptor(server_udp, Vec::new(), obf_id(&server_nid));
-        let server = quinn::Endpoint::new_with_abstract_socket(
-            quinn::EndpointConfig::default(),
-            Some(quic_server_config(&server_key).unwrap()),
-            Arc::new(server_sock),
-            Arc::new(quinn::TokioRuntime),
-        )
-        .unwrap();
-        let server_addr = server.local_addr().unwrap();
-
-        // Client endpoint over an initiator socket keyed to the server's obf_id.
-        let client_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let client_sock = ObfsSocket::initiator(client_udp, Vec::new(), obf_id(&server_nid));
-        let client = quinn::Endpoint::new_with_abstract_socket(
-            quinn::EndpointConfig::default(),
-            None,
-            Arc::new(client_sock),
-            Arc::new(quinn::TokioRuntime),
-        )
-        .unwrap();
-
-        let server_task = tokio::spawn(async move {
-            let conn = server.accept().await.unwrap().await.unwrap();
-            // The server learns the client's node ID from its raw key (§4.1).
-            assert_eq!(peer_node_id(&conn), client_nid);
-            assert_eq!(alpn(&conn), ALPN);
-        });
-
-        let conn = client
-            .connect_with(
-                quic_client_config(&client_key).unwrap(),
-                server_addr,
-                "ed3k",
-            )
-            .unwrap()
-            .await
-            .unwrap();
-
-        // The dialer verifies the peer is the server it expected (§4.1) and that
-        // the ed3k ALPN was negotiated — proof the whole obfuscated QUIC path works.
-        assert_eq!(peer_node_id(&conn), server_nid);
-        assert_eq!(alpn(&conn), ALPN);
-
-        server_task.await.unwrap();
+        // Each side verifies the other's node ID from its raw key (§4.1): the
+        // dialer against the server it expected, the server learning the client.
+        assert_eq!(peer_node_id(&pair.client_conn), pair.server_key.node_id());
+        assert_eq!(peer_node_id(&pair.server_conn), pair.client_key.node_id());
+        // The ed3k ALPN was negotiated — the whole obfuscated QUIC path works.
+        assert_eq!(alpn(&pair.client_conn), ALPN);
+        assert_eq!(alpn(&pair.server_conn), ALPN);
     }
 }
