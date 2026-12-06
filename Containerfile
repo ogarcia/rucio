@@ -153,6 +153,9 @@ EXPOSE 3003/tcp
 # RUCIOD_EMULE_UDP_PORT / RUCIOD_EMULE_TCP_PORT and map the ones you use.
 EXPOSE 4672/udp
 EXPOSE 4662/tcp
+# ed3k network (ed3k builds, enabled by default): one UDP port for its obfuscated
+# QUIC. Change it with RUCIOD_ED3K_PORT; disable ed3k with RUCIOD_ED3K_ENABLED=false.
+EXPOSE 4663/udp
 
 ENTRYPOINT ["/usr/bin/ruciod"]
 
@@ -184,6 +187,9 @@ EXPOSE 3003/tcp
 # RUCIOD_EMULE_UDP_PORT / RUCIOD_EMULE_TCP_PORT and map the ones you use.
 EXPOSE 4672/udp
 EXPOSE 4662/tcp
+# ed3k network (ed3k builds, enabled by default): one UDP port for its obfuscated
+# QUIC. Change it with RUCIOD_ED3K_PORT; disable ed3k with RUCIOD_ED3K_ENABLED=false.
+EXPOSE 4663/udp
 
 ENTRYPOINT ["/usr/bin/ruciod"]
 

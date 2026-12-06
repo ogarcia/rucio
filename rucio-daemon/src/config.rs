@@ -448,9 +448,9 @@ impl EmuleConfig {
 /// bridge and a full ed3k Kad come later.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Ed3kConfig {
-    /// Enable the ed3k subsystem at runtime. Off by default: a node opts in to
-    /// speaking ed3k. Override via `RUCIOD_ED3K_ENABLED`.
-    #[serde(default)]
+    /// Enable the ed3k subsystem at runtime. On by default (like eMule): a node
+    /// speaks ed3k unless told not to. Disable via `RUCIOD_ED3K_ENABLED=false`.
+    #[serde(default = "Ed3kConfig::default_enabled")]
     pub enabled: bool,
 
     /// UDP port the ed3k node listens on (its own port, unrelated to eMule's).
@@ -474,6 +474,10 @@ pub struct Ed3kConfig {
 }
 
 impl Ed3kConfig {
+    fn default_enabled() -> bool {
+        true
+    }
+
     fn default_port() -> u16 {
         4663
     }
@@ -482,7 +486,7 @@ impl Ed3kConfig {
 impl Default for Ed3kConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: Self::default_enabled(),
             port: Self::default_port(),
             identity_path: default_ed3k_identity_path(),
             bootstrap: Vec::new(),
