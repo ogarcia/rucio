@@ -1233,6 +1233,11 @@ pub async fn run_ed2k_download(
             };
             // Merge new peers into the cache — deduplicate by (IP, tcp_port).
             for s in fresh {
+                // §14 bridge: if this eD2K source also speaks ed3k (its user hash
+                // is a §14.2 derived hash), remember its ed3k endpoint so a
+                // multi-network download can pull from it over ed3k too.
+                #[cfg(feature = "ed3k")]
+                crate::ed3k::note_ed2k_source(&s.user_hash, std::net::IpAddr::V4(s.ip), s.tcp_port);
                 if !cached_sources
                     .iter()
                     .any(|c| c.ip == s.ip && c.tcp_port == s.tcp_port)

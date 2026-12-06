@@ -11,16 +11,19 @@
 //! eMule-discovery bridge and a full ed3k Kad come later; none of this touches the
 //! eMule identity or credits.
 
+use std::collections::HashMap;
 use std::io::{Seek, SeekFrom, Write};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tokio::net::UdpSocket;
 use tracing::{debug, info, warn};
 
+use rucio_ed3k::discovery::{self, DialHint};
 use rucio_ed3k::identity::obf_id;
 use rucio_ed3k::tls::NodeKey;
 use rucio_ed3k::transfer::{self, BlockSink, DownloadSummary, ServedFile};
@@ -382,15 +385,108 @@ fn chunk_blocks(chunk_idx: u32, chunk_size: u32, total_size: u64) -> Vec<u64> {
     (start / bl..end.div_ceil(bl)).collect()
 }
 
-/// Fetch the reserved transfer `chunks` of `root` from one ed3k `peer` into the
+/// An ed3k dial target: a configured bootstrap peer (whose full node ID we know) or
+/// a §14-discovered peer (known only by its `obf_id` prefix, derived from an eD2K
+/// user hash). Both dial with the `obf_id`; a bootstrap peer is verified exactly
+/// against its node ID, a discovered one by the 12-byte prefix match (§14.2).
+#[derive(Clone, Copy)]
+struct Ed3kSource {
+    addr: SocketAddr,
+    obf_id: [u8; 12],
+    node_id: Option<[u8; 16]>,
+}
+
+impl Ed3kSource {
+    fn from_bootstrap(p: &BootstrapPeer) -> Self {
+        Self {
+            addr: p.addr,
+            obf_id: obf_id(&p.node_id),
+            node_id: Some(p.node_id),
+        }
+    }
+
+    fn from_hint(h: &DialHint) -> Self {
+        Self {
+            addr: h.addr,
+            obf_id: h.obf_id,
+            node_id: None,
+        }
+    }
+
+    /// Whether the peer that answered is the one this source pointed to: an exact
+    /// node-ID match for a bootstrap peer, a §14.2 obf_id-prefix match otherwise.
+    fn verify(&self, presented: &[u8; 16]) -> bool {
+        match self.node_id {
+            Some(id) => presented == &id,
+            None => presented[..12] == self.obf_id,
+        }
+    }
+}
+
+/// How long a §14-discovered ed3k peer stays a candidate after its eD2K source
+/// record was last seen.
+const ED3K_PEER_TTL: Duration = Duration::from_secs(30 * 60);
+/// Cap on remembered discovered peers, so a flood of eD2K sources can't grow the
+/// set without bound (oldest-to-expire dropped first).
+const ED3K_PEER_MAX: usize = 256;
+/// At most this many ed3k peers are dialed in one fetch round, so a large candidate
+/// set can't turn a round into a long sweep of handshakes.
+const ED3K_DIAL_CAP: usize = 8;
+
+/// Ed3k peers discovered through the eD2K bridge (§14), keyed by endpoint and
+/// obf_id, each with an expiry. Shared process-wide so the eMule worker can record
+/// them without threading a handle through its machinery.
+type DiscoveredPeers = Mutex<HashMap<(SocketAddr, [u8; 12]), Instant>>;
+static DISCOVERED: OnceLock<DiscoveredPeers> = OnceLock::new();
+
+fn discovered() -> &'static DiscoveredPeers {
+    DISCOVERED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Record an eD2K source the eMule bridge saw: if its user hash is a §14.2 derived
+/// ed3k hash, remember the peer's ed3k endpoint for [`ED3K_PEER_TTL`] so a
+/// multi-network download can try it. A no-op for a plain eD2K source.
+pub fn note_ed2k_source(user_hash: &[u8; 16], ip: IpAddr, tcp_port: u16) {
+    let Some(hint) = discovery::recognise_source(user_hash, ip, tcp_port) else {
+        return;
+    };
+    let now = Instant::now();
+    let mut g = discovered().lock().unwrap();
+    g.retain(|_, until| *until > now);
+    g.insert((hint.addr, hint.obf_id), now + ED3K_PEER_TTL);
+    // Keep the set bounded: drop the soonest-to-expire beyond the cap.
+    if g.len() > ED3K_PEER_MAX {
+        let mut by_exp: Vec<_> = g.iter().map(|(k, v)| (*v, *k)).collect();
+        by_exp.sort_unstable_by_key(|(exp, _)| *exp);
+        let excess = g.len() - ED3K_PEER_MAX;
+        for (_, k) in by_exp.into_iter().take(excess) {
+            g.remove(&k);
+        }
+    }
+}
+
+/// Live §14-discovered ed3k peers, expired entries pruned.
+fn discovered_hints() -> Vec<DialHint> {
+    let now = Instant::now();
+    let mut g = discovered().lock().unwrap();
+    g.retain(|_, until| *until > now);
+    g.keys()
+        .map(|(addr, obf_id)| DialHint {
+            addr: *addr,
+            obf_id: *obf_id,
+        })
+        .collect()
+}
+
+/// Fetch the reserved transfer `chunks` of `root` from one ed3k `src` into the
 /// shared `.part`, pulling each chunk's 256 KiB blocks and verifying them against
 /// the root (§12.4). Returns the chunks fully written, in order — the caller folds
-/// those into the download and re-queues the rest. Dials the peer and opens one
+/// those into the download and re-queues the rest. Dials the source and opens one
 /// file stream (fetching the chaining values once), then fetches chunk by chunk so
 /// a mid-stream failure still banks what already arrived.
 async fn fetch_reserved_chunks(
     handle: &Ed3kHandle,
-    peer: &BootstrapPeer,
+    src: &Ed3kSource,
     root: blake3::Hash,
     ctx: &Ed3kPartContext,
     chunks: &[u32],
@@ -398,13 +494,13 @@ async fn fetch_reserved_chunks(
     let _active = ActiveGuard::new(&handle.metrics.active_downloads);
 
     let udp = UdpSocket::bind("0.0.0.0:0").await?;
-    let endpoint = transport::dialer(udp, obf_id(&peer.node_id))?;
-    let conn = transport::connect(&endpoint, &handle.key, peer.addr).await?;
+    let endpoint = transport::dialer(udp, src.obf_id)?;
+    let conn = transport::connect(&endpoint, &handle.key, src.addr).await?;
 
-    // The peer that answered must be the one we dialed (§4.1).
+    // The peer that answered must be the one the source pointed to (§4.1, §14.2).
     let presented = peer_node_id(&conn).context("peer presented no usable identity")?;
-    if presented != peer.node_id {
-        anyhow::bail!("ed3k peer node ID mismatch at {}", peer.addr);
+    if !src.verify(&presented) {
+        anyhow::bail!("ed3k peer identity mismatch at {}", src.addr);
     }
 
     let mut dl = transfer::open_download(&conn, root).await?;
@@ -437,7 +533,7 @@ async fn fetch_reserved_chunks(
                 done.push(chunk);
             }
             Err(e) => {
-                debug!(peer = %peer.addr, chunk, error = %e, "ed3k chunk fetch failed");
+                debug!(addr = %src.addr, chunk, error = %e, "ed3k chunk fetch failed");
                 break;
             }
         }
@@ -457,20 +553,27 @@ pub struct Ed3kFetchOutcome {
 }
 
 /// Try the known ed3k peers in turn for the reserved `chunks` of `root`, returning
-/// the chunks the first peer that has the file supplies. The candidate peers are
-/// the configured bootstrap nodes for now; the §14 eD2K bridge will feed real
-/// per-file sources later. Returns empty if no ed3k peer serves the file.
+/// the chunks the first peer that has the file supplies. Candidates are the
+/// configured bootstrap peers plus the ed3k peers discovered through the eD2K bridge
+/// (§14), capped at [`ED3K_DIAL_CAP`] dials per round. Empty if none serves the file.
 pub async fn fetch_reserved(
     handle: &Ed3kHandle,
     root: blake3::Hash,
     ctx: &Ed3kPartContext,
     chunks: &[u32],
 ) -> Vec<u32> {
-    for peer in &handle.bootstrap {
-        match fetch_reserved_chunks(handle, peer, root, ctx, chunks).await {
+    let mut sources: Vec<Ed3kSource> = handle
+        .bootstrap
+        .iter()
+        .map(Ed3kSource::from_bootstrap)
+        .collect();
+    sources.extend(discovered_hints().iter().map(Ed3kSource::from_hint));
+
+    for src in sources.iter().take(ED3K_DIAL_CAP) {
+        match fetch_reserved_chunks(handle, src, root, ctx, chunks).await {
             Ok(done) if !done.is_empty() => {
                 info!(
-                    peer = %peer.addr,
+                    addr = %src.addr,
                     root = %root.to_hex(),
                     got = done.len(),
                     "ed3k supplied chunks for a multi-network download"
@@ -478,7 +581,7 @@ pub async fn fetch_reserved(
                 return done;
             }
             Ok(_) => {}
-            Err(e) => debug!(peer = %peer.addr, error = %e, "ed3k source attempt failed"),
+            Err(e) => debug!(addr = %src.addr, error = %e, "ed3k source attempt failed"),
         }
     }
     Vec::new()
@@ -503,6 +606,58 @@ fn hex16(id: &[u8; 16]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn note_ed2k_source_records_only_derived_ed3k_peers() {
+        use rucio_ed3k::identity;
+        use rucio_ed3k::tls::NodeKey;
+
+        // A source whose eD2K user hash is derived from an ed3k node ID (§14.2) is
+        // remembered as a dial hint pointing at its UDP = TCP port (§14.1).
+        let key = NodeKey::generate().unwrap();
+        let node_id = key.node_id();
+        let hash = identity::derived_ed2k_user_hash(&node_id);
+        let ip = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 23));
+        note_ed2k_source(&hash, ip, 4662);
+        assert!(discovered_hints().iter().any(|h| {
+            h.addr == SocketAddr::new(ip, 4662) && h.obf_id == identity::obf_id(&node_id)
+        }));
+
+        // A plain (non-derived) user hash is ignored — unique IP so the shared
+        // process-wide registry can't let another test's entry mask the check.
+        let plain_ip = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 99));
+        note_ed2k_source(&[0u8; 16], plain_ip, 4662);
+        assert!(
+            !discovered_hints()
+                .iter()
+                .any(|h| h.addr == SocketAddr::new(plain_ip, 4662))
+        );
+    }
+
+    #[test]
+    fn ed3k_source_verification_matches_its_origin() {
+        let node_id = [0xABu8; 16];
+        let addr = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 4673);
+
+        // A bootstrap source is verified against the full node ID.
+        let boot = Ed3kSource::from_bootstrap(&BootstrapPeer { node_id, addr });
+        assert!(boot.verify(&node_id));
+        let mut other = node_id;
+        other[15] ^= 1;
+        assert!(!boot.verify(&other));
+
+        // A discovered source accepts any node ID sharing its 12-byte obf_id (§14.2).
+        let hint = DialHint {
+            addr,
+            obf_id: obf_id(&node_id),
+        };
+        let disc = Ed3kSource::from_hint(&hint);
+        assert!(disc.verify(&node_id)); // prefix matches
+        assert!(disc.verify(&other)); // differs only past the obf_id prefix
+        let mut off_prefix = node_id;
+        off_prefix[0] ^= 1;
+        assert!(!disc.verify(&off_prefix));
+    }
 
     #[test]
     fn parses_a_valid_bootstrap_entry() {
