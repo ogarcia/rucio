@@ -101,6 +101,8 @@ rustls      = { version = "0.23", default-features = false, features = ["ring"] 
 # ed25519 keygen + signing for the ed3k node key (raw public keys over QUIC);
 # ring is already the workspace's sole crypto provider (see rustls above).
 ring        = "0.17"
+# QUIC for the ed3k transport (reused from libp2p's tree, same versions)
+quinn       = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 
 # error handling
 thiserror   = "2"

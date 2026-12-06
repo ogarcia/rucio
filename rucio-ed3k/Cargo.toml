@@ -13,6 +13,8 @@ blake3      = { workspace = true }
 # rustls, ring and quinn are reused from the existing dependency tree (libp2p).
 rustls      = { workspace = true, features = ["std"] }
 ring        = { workspace = true }
+quinn       = { workspace = true }
+tokio       = { workspace = true }
 
 [dev-dependencies]
 hex         = { workspace = true }
