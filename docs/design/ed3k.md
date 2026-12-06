@@ -124,6 +124,64 @@ file, in the ideal case.** Explicit exclusions for that first version:
 - **No extensions** at all.
 - **Public network only** (`net_id` empty).
 
+## Network strategy & go/no-go (2026-12-06)
+
+Honest status after M0–M5: the file-exchange core works **peer to peer** (two
+nodes, manual bootstrap, one file, fully BLAKE3-verified), but it is **not
+real-world functional**. A node started from empty only *listens* and dials the
+bootstrap peers it was handed, on demand, per download. There is **no discovery,
+no default bootstrap, and no live ed3k network** to join — adoption is ~0 and no
+seed nodes exist. In practice, today, nobody would ever download anything from
+"the ed3k network" because there is no network.
+
+The protocol does define the missing layers — connectivity classification and NAT
+traversal (§9: `ReachTest` → `open`/`cone`/`symmetric`/`unknown`, relays, hole
+punching), a DHT (§10 Kad), index nodes (§11), the upload queue (§12.5) — but we
+implement none of them, and they are a multi-month effort.
+
+Two ways forward were weighed:
+
+- **Path A — a full, self-sufficient ed3k stack** (Kad §10 + NAT-T §9 + dual-stack
+  §8 + queue §12.5 + running seed infrastructure). **Rejected for now.** It is
+  months of work *and still reaches no one*, because a self-sufficient network with
+  no seed nodes is an empty network. Building it before there is any adoption signal
+  is building a complete stack for an empty pool. **Frozen** until there is real
+  evidence of ed3k users.
+
+- **Path B — discovery through the eD2K bridge (§14). Chosen.** Instead of birthing
+  a dead ed3k Kad, borrow eMule's **live** eD2K/Kad network — which Rucio already
+  speaks — as the rendezvous. Among the eD2K sources our eMule bridge *already*
+  finds (Kad source results, source exchange, `OP_FOUNDSOURCES_OBFU`), recognise the
+  ones that also speak ed3k (§14.2 derived user hash), derive their ed3k endpoint
+  (§14.1: ed3k UDP port = that peer's eD2K TCP port), dial them over ed3k, and pull
+  the file by its BLAKE3 root. This needs **no seeds and no ed3k Kad**, reuses the
+  dormant `discovery.rs` helpers and the existing eMule source machinery, and is a
+  fraction of the code. Honest caveat: it only surfaces ed3k peers who *also* run
+  eMule and share that file on eD2K — ~0 today, but a **real, testable** path (vs.
+  eMuleQt, the reference impl, which bridges the same way), and infinitely more than
+  Path A's zero-reachable.
+
+  Scope of the first B milestone: the **recognition / download** half only (clean;
+  touches no identity). The **announce** half — letting others discover us via a
+  user hash derived from our ed3k node ID — is deferred, because it rubs against the
+  deliberately stable eMule user hash we keep to avoid `DetectHashChanger` bans.
+
+**End goal driving B:** a single download, keyed by BLAKE3 root, whose source pool
+is fed by *both* Rucio's own DHT and the eD2K-discovered ed3k sources — pulling
+Rucio 1 MiB slices and ed3k 256 KiB slices at the same time (feasible: aligned
+block boundaries, self-verifying BLAKE3 slices, progress tracked as a 256 KiB
+byte-range set). Rucio and ed3k share one file identity, so a file can arrive part
+from Rucio, part from ed3k.
+
+**Phased plan for B:** (1) recognise ed3k-capable sources in the eMule worker; (2)
+add them as a source type to the per-root download job; (3) a real multi-network
+download of one file.
+
+This section is the basis for the go/no-go note to the spec author: we are not
+diving into an empty pool. The file-exchange core is done and reviewable; the
+network layer waits on adoption, and discovery, when we add it, rides eMule's live
+network rather than a non-existent ed3k one.
+
 ## Testing
 
 To download from an ed3k peer we need an ed3k peer to download from. Two routes:
