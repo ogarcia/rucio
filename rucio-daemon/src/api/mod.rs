@@ -6,6 +6,8 @@
 pub mod categories;
 pub mod config;
 pub mod downloads;
+#[cfg(feature = "ed3k")]
+pub mod ed3k;
 pub mod emule;
 pub mod fs;
 pub mod health;
@@ -528,6 +530,10 @@ pub struct AppState {
     /// `None` when eMule is disabled at runtime.
     #[cfg(feature = "emule-compat")]
     pub ed2k_index: Option<crate::ed2k_index::Ed2kIndex>,
+    /// The ed3k node, present when the `ed3k` feature is compiled in and
+    /// `ed3k.enabled` is set; `None` otherwise. Its own independent network.
+    #[cfg(feature = "ed3k")]
+    pub ed3k: Option<Arc<crate::ed3k::Ed3kHandle>>,
     /// External IP address as reported by UPnP gateway.  `None` when no gateway found.
     pub external_ip: crate::upnp::ExternalIp,
     /// Per-download live statistics (sources, pieces in flight, speed).
@@ -605,8 +611,19 @@ pub fn router(state: AppState) -> Router {
     r.with_state(state)
 }
 
+/// The ed3k routes, present only when the `ed3k` feature is compiled in.
+#[cfg(feature = "ed3k")]
+fn ed3k_router() -> Router<AppState> {
+    ed3k::router()
+}
+#[cfg(not(feature = "ed3k"))]
+fn ed3k_router() -> Router<AppState> {
+    Router::new()
+}
+
 fn v1_router() -> Router<AppState> {
     Router::new()
+        .merge(ed3k_router())
         // status & peers
         .route("/status", routing::get(status::get_status))
         .route("/peers", routing::get(status::get_peers))

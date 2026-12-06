@@ -201,6 +201,15 @@ pub trait BlockSink {
     fn put(&mut self, offset: u64, bytes: &[u8]) -> std::io::Result<()>;
 }
 
+/// What a completed download reports: the size and the name the uploader gave.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadSummary {
+    /// The file's size in bytes.
+    pub size: u64,
+    /// The name the uploader advertised (untrusted — sanitise before use as a path).
+    pub name: String,
+}
+
 /// A [`BlockSink`] that assembles the whole file in memory.
 #[derive(Default)]
 pub struct VecSink {
@@ -339,14 +348,14 @@ pub async fn download(conn: &Connection, root: blake3::Hash) -> Result<Vec<u8>, 
 }
 
 /// Download the file named by `root` from `conn` as the downloader, writing each
-/// verified block to `sink` as it arrives (§12) and returning the file's size.
+/// verified block to `sink` as it arrives (§12) and returning its size and name.
 /// Expects a slot at once (`rank = 0`); a queued answer is an error until queueing
 /// lands.
 pub async fn download_to(
     conn: &Connection,
     root: blake3::Hash,
     sink: &mut impl BlockSink,
-) -> Result<u64, TransferError> {
+) -> Result<DownloadSummary, TransferError> {
     let (mut send, mut recv) = conn.open_bi().await.map_err(FrameError::from)?;
 
     // Open the stream with the file's root (§12.1).
@@ -368,6 +377,7 @@ pub async fn download_to(
     }
 
     let size = status.size;
+    let name = status.name;
     let n = block_count(size);
 
     // Learn and check the block chaining values (§12.4). A file of one block (or
@@ -457,7 +467,7 @@ pub async fn download_to(
     }
 
     send.finish().map_err(FrameError::from)?;
-    Ok(size)
+    Ok(DownloadSummary { size, name })
 }
 
 #[cfg(test)]

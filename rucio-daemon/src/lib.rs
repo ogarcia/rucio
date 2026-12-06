@@ -758,6 +758,20 @@ pub async fn run_until<F: std::future::Future<Output = ()>>(
         (Arc::new(tokio::sync::RwLock::new(None)), None)
     };
 
+    // --- ed3k: its own obfuscated-QUIC network (opt-in, independent of eMule) --
+    #[cfg(feature = "ed3k")]
+    let ed3k_handle = if config.ed3k.enabled {
+        match crate::ed3k::start(&config, db.clone()).await {
+            Ok(h) => Some(Arc::new(h)),
+            Err(e) => {
+                warn!("Failed to start ed3k node: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let app_state = api::AppState {
         db: db.clone(),
         config: Arc::clone(&config),
@@ -793,6 +807,8 @@ pub async fn run_until<F: std::future::Future<Output = ()>>(
         emule_cancel: emule_cancel.clone(),
         #[cfg(feature = "emule-compat")]
         ed2k_index: ed2k_index.clone(),
+        #[cfg(feature = "ed3k")]
+        ed3k: ed3k_handle.clone(),
         external_ip,
         live_stats: Arc::clone(&live_stats),
         upload_stats: Arc::clone(&upload_stats),

@@ -22,7 +22,7 @@ use tracing::{debug, info, warn};
 
 use rucio_ed3k::identity::obf_id;
 use rucio_ed3k::tls::NodeKey;
-use rucio_ed3k::transfer::{self, BlockSink, ServedFile};
+use rucio_ed3k::transfer::{self, BlockSink, DownloadSummary, ServedFile};
 use rucio_ed3k::transport;
 
 use crate::config::Config;
@@ -168,21 +168,21 @@ impl BlockSink for PartSink {
 }
 
 /// Download the file named by `root` into `part_path`, trying each bootstrap peer
-/// until one serves it. Returns the number of bytes written. The caller finalizes
-/// the `.part` (move into place, index as a share) as for any download.
+/// until one serves it. Returns the file's size and advertised name. The caller
+/// finalizes the `.part` (move into place, index as a share) as for any download.
 pub async fn download_to_part(
     handle: &Ed3kHandle,
     root: blake3::Hash,
     part_path: &Path,
-) -> Result<u64> {
+) -> Result<DownloadSummary> {
     if handle.bootstrap.is_empty() {
         anyhow::bail!("no ed3k bootstrap peers configured");
     }
     for peer in &handle.bootstrap {
         match dial_and_download(&handle.key, peer, root, part_path).await {
-            Ok(size) => {
-                info!(peer = %peer.addr, bytes = size, "ed3k download complete");
-                return Ok(size);
+            Ok(summary) => {
+                info!(peer = %peer.addr, bytes = summary.size, "ed3k download complete");
+                return Ok(summary);
             }
             Err(e) => {
                 debug!(peer = %peer.addr, error = %e, "ed3k peer did not serve the file");
@@ -192,6 +192,41 @@ pub async fn download_to_part(
     anyhow::bail!("no ed3k peer served {}", root.to_hex())
 }
 
+/// Download the file named by `root` over ed3k and place it in the download
+/// directory, indexed as a share (so it can itself be served). Returns the final
+/// path and its BLAKE3 root (which, being block-size independent, equals `root`).
+pub async fn download_and_finalize(
+    handle: &Ed3kHandle,
+    config: &Config,
+    db: &Db,
+    root: blake3::Hash,
+) -> Result<(std::path::PathBuf, [u8; 32])> {
+    let part = config
+        .storage
+        .temp_dir
+        .join(format!("{}.ed3k.part", root.to_hex()));
+    let summary = download_to_part(handle, root, &part).await?;
+
+    let name = safe_name(&summary.name).unwrap_or_else(|| format!("{}.bin", root.to_hex()));
+    std::fs::create_dir_all(&config.storage.download_dir)?;
+    let dest = config.storage.download_dir.join(&name);
+    crate::fsutil::move_file(&part, &dest).await?;
+
+    let got = crate::api::shares::index_file(db, &dest, Some(&config.storage.outboard_dir)).await?;
+    info!(path = %dest.display(), root = %root.to_hex(), "ed3k download finalized");
+    Ok((dest, got))
+}
+
+/// The final path component of an untrusted peer-supplied name, rejecting anything
+/// that is empty or tries to escape the download directory.
+fn safe_name(name: &str) -> Option<String> {
+    let base = Path::new(name).file_name()?.to_str()?;
+    if base.is_empty() || base == "." || base == ".." {
+        return None;
+    }
+    Some(base.to_string())
+}
+
 /// Dial one peer and stream the file to `part_path`, verifying the peer's identity
 /// against the node ID we dialed (§4.1).
 async fn dial_and_download(
@@ -199,7 +234,7 @@ async fn dial_and_download(
     peer: &BootstrapPeer,
     root: blake3::Hash,
     part_path: &Path,
-) -> Result<u64> {
+) -> Result<DownloadSummary> {
     let udp = UdpSocket::bind("0.0.0.0:0").await?;
     let endpoint = transport::dialer(udp, obf_id(&peer.node_id))?;
     let conn = transport::connect(&endpoint, key, peer.addr).await?;
@@ -219,9 +254,9 @@ async fn dial_and_download(
         .truncate(true)
         .open(part_path)?;
     let mut sink = PartSink { file };
-    let size = transfer::download_to(&conn, root, &mut sink).await?;
+    let summary = transfer::download_to(&conn, root, &mut sink).await?;
     sink.file.sync_all()?;
-    Ok(size)
+    Ok(summary)
 }
 
 /// The 16-byte ed3k node ID of a connected peer, from the raw Ed25519 key it
@@ -257,5 +292,15 @@ mod tests {
         assert!(parse_bootstrap("no-at-sign").is_none());
         assert!(parse_bootstrap("short@203.0.113.7:4663").is_none());
         assert!(parse_bootstrap("cf617f4479e97358c9d31741900a90ae@not-an-addr").is_none());
+    }
+
+    #[test]
+    fn safe_name_strips_paths_and_rejects_traversal() {
+        assert_eq!(safe_name("movie.mkv").as_deref(), Some("movie.mkv"));
+        // A peer cannot escape the download directory.
+        assert_eq!(safe_name("/etc/passwd").as_deref(), Some("passwd"));
+        assert_eq!(safe_name("../../secret").as_deref(), Some("secret"));
+        assert!(safe_name("").is_none());
+        assert!(safe_name("..").is_none());
     }
 }
