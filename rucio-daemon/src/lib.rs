@@ -709,6 +709,7 @@ pub async fn run_until<F: std::future::Future<Output = ()>>(
                     tcp_port,
                     kad_udp_port: config.emule.udp_port,
                     user_hash: emule_user_hash,
+                    announce_hash: crate::emule_identity::announce_hash(&config),
                     nick: config.emule.nick.clone(),
                     downloads: active_downloads.clone(),
                     inbound_connections: emule_inbound_connections.clone(),

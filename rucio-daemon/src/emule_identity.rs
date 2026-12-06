@@ -73,6 +73,24 @@ pub fn load_or_create(path: &Path) -> [u8; 16] {
     }
 }
 
+/// The second eD2K user hash this node also announces, or `None`.
+///
+/// When the ed3k node is enabled, we publish a hash **derived from the ed3k node
+/// ID** (§14.2) as our Kad source owner, so ed3k peers recognise us as a source and
+/// dial our ed3k endpoint. This is distinct from the credit hash
+/// ([`load_or_create`]): the credit hash still identifies us in HELLO and carries
+/// our eMule standing, so announcing never resets it. Returns `None` when ed3k is
+/// off (or compiled out), in which case only the credit hash is used, as before.
+pub fn announce_hash(config: &crate::config::Config) -> Option<[u8; 16]> {
+    #[cfg(feature = "ed3k")]
+    if config.ed3k.enabled {
+        let key = crate::ed3k_identity::load_or_create(&config.ed3k.identity_path);
+        return Some(rucio_ed3k::identity::derived_ed2k_user_hash(&key.node_id()));
+    }
+    let _ = config;
+    None
+}
+
 /// Read and validate a 16-byte hash from `path`; `None` if missing/malformed.
 fn read_hash(path: &Path) -> Option<[u8; 16]> {
     let bytes = std::fs::read(path).ok()?;
@@ -138,6 +156,31 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(b, c);
         assert_ne!(a, [0u8; 16], "must never be the null hash");
+    }
+
+    #[cfg(feature = "ed3k")]
+    #[test]
+    fn announce_hash_is_a_recognisable_derived_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.ed3k.enabled = true;
+        config.ed3k.identity_path = dir.path().join("ed3k_identity.key");
+
+        let announced = announce_hash(&config).expect("ed3k on → a derived announce hash");
+        assert_ne!(announced, [0u8; 16]);
+
+        // The §14 recognition side accepts what we announce and recovers our ed3k
+        // node-ID prefix — i.e. a peer that sees this hash as a Kad source knows to
+        // dial our ed3k endpoint. This is the invariant the whole announce rests on.
+        let key = crate::ed3k_identity::load_or_create(&config.ed3k.identity_path);
+        let obf = rucio_ed3k::identity::recognise_ed2k_user_hash(&announced)
+            .expect("our announce hash must be recognised as a derived ed3k source");
+        assert_eq!(obf, rucio_ed3k::identity::obf_id(&key.node_id()));
+
+        // Disabled explicitly: only the credit hash, as before.
+        let mut off = crate::config::Config::default();
+        off.ed3k.enabled = false;
+        assert!(announce_hash(&off).is_none());
     }
 
     #[test]

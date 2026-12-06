@@ -293,6 +293,12 @@ pub struct KadTaskConfig {
     /// advertise in HELLO and decrypt inbound obfuscation with. This is distinct
     /// from the node's routing `KadId`.
     pub user_hash: [u8; 16],
+    /// The hash to publish as the source owner instead of `user_hash`, or `None`.
+    /// When ed3k announces this node (§14), the published owner is a hash derived
+    /// from the ed3k node ID so ed3k peers recognise us; the credit `user_hash`
+    /// stays what we advertise in HELLO. An eD2K downloader that keys obfuscation to
+    /// this published hash is still accepted (the upload server tries both).
+    pub announce_hash: Option<[u8; 16]>,
 }
 
 impl Default for KadTaskConfig {
@@ -309,6 +315,7 @@ impl Default for KadTaskConfig {
             keepalive_interval: Duration::from_secs(60),
             initial_external_ip: std::net::Ipv4Addr::UNSPECIFIED,
             user_hash: [0u8; 16],
+            announce_hash: None,
         }
     }
 }
@@ -601,7 +608,11 @@ async fn run_task(
                         // The source owner ID is our user hash in eMule's CUInt128
                         // wire form (swapped) — NOT the node's routing id — so a
                         // downloader recovers our user hash and can obfuscate to us.
-                        let source_owner = kad_id_from_hash(&cfg.user_hash);
+                        // When announcing for ed3k (§14) we publish the derived hash
+                        // instead, so ed3k peers recognise us; the upload server
+                        // accepts obfuscation keyed to either hash.
+                        let owner_hash = cfg.announce_hash.unwrap_or(cfg.user_hash);
+                        let source_owner = kad_id_from_hash(&owner_hash);
                         let (search, pkts) = ActiveSearch::new_publish(
                             target, source_owner, cfg.tcp_port, our_udp_port, file_size,
                             crate::transfer::TCP_CONNECT_OPTIONS, deadline,

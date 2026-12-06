@@ -2293,6 +2293,13 @@ pub struct UploadContext {
     pub kad_udp_port: u16,
     /// Our persistent eMule user hash (credit identity) advertised in HELLO.
     pub user_hash: [u8; 16],
+    /// A second user hash we also accept as an inbound TCP-obfuscation key, or
+    /// `None`. When ed3k announces us as a Kad source it publishes a hash derived
+    /// from our ed3k node ID (§14.2) as the source owner, and a downloader keys its
+    /// obfuscation to that hash. Accepting it here lets such a peer connect
+    /// obfuscated without the credit identity (`user_hash`, used everywhere else)
+    /// ever changing.
+    pub announce_hash: Option<[u8; 16]>,
     /// Our nickname (CT_NAME) advertised in HELLO. Empty = no name tag.
     pub nick: String,
     /// Files currently being downloaded — the upload whitelist.
@@ -2354,13 +2361,16 @@ pub async fn serve_incoming(listener: TcpListener, ctx: Arc<UploadContext>) {
 /// derive the RC4 streams, validate the requester's sync magic, send our own,
 /// and return the live ciphers.
 ///
-/// The requester keyed its streams to **our** user hash (the connection target),
-/// so we need only our own hash: its send key ([`MAGIC_REQUESTER`]) is our recv
-/// key and its recv key ([`MAGIC_SERVER`]) is our send key. eMule discards the
-/// first 1024 RC4 bytes on TCP.
+/// The requester keyed its streams to the hash it knows us by (the connection
+/// target): its send key ([`MAGIC_REQUESTER`]) is our recv key and its recv key
+/// ([`MAGIC_SERVER`]) is our send key. That hash is normally our credit `our_hash`,
+/// but a peer that found us as a Kad source published for ed3k discovery (§14) keys
+/// to our derived `announce_hash` instead — so we try each, confirmed by the SYNC
+/// magic. eMule discards the first 1024 RC4 bytes on TCP.
 async fn negotiate_inbound_obfuscation(
     stream: &mut TcpStream,
     our_hash: &[u8; 16],
+    announce_hash: Option<&[u8; 16]>,
     op_timeout: Duration,
 ) -> io::Result<ObfCiphers> {
     // Peek (non-consuming) so the plaintext path can read the full frame,
@@ -2386,25 +2396,37 @@ async fn negotiate_inbound_obfuscation(
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "obfuscation preamble timeout"))??;
     let rand: [u8; 4] = preamble[1..5].try_into().unwrap();
 
-    let mut recv = Rc4::new(&tcp_obf_rc4_key(our_hash, MAGIC_REQUESTER, &rand));
-    let mut send = Rc4::new(&tcp_obf_rc4_key(our_hash, MAGIC_SERVER, &rand));
-    recv.discard(1024);
-    send.discard(1024);
-
     // Requester's negotiation: SYNC[4] + supported[1] + preferred[1] + pad_len[1]
-    // (then pad_len padding bytes), all encrypted with its send key (our recv).
-    let mut head = [0u8; 7];
-    timeout(op_timeout, stream.read_exact(&mut head))
+    // (then pad_len padding bytes), encrypted with its send key (our recv). We do
+    // not yet know which hash it keyed to, so read the fixed head raw and try each
+    // candidate on a copy — the decrypted SYNC magic tells us the right key.
+    let mut head_raw = [0u8; 7];
+    timeout(op_timeout, stream.read_exact(&mut head_raw))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "obfuscation request timeout"))??;
-    recv.apply(&mut head);
-    let magic = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
-    if magic != MAGICVALUE_SYNC {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("obfuscation handshake failed: bad sync magic 0x{magic:08x}"),
-        ));
+
+    let candidates = std::iter::once(our_hash).chain(announce_hash.filter(|a| *a != our_hash));
+    let mut negotiated: Option<(Rc4, Rc4, [u8; 7])> = None;
+    for key_hash in candidates {
+        let mut recv = Rc4::new(&tcp_obf_rc4_key(key_hash, MAGIC_REQUESTER, &rand));
+        recv.discard(1024);
+        let mut head = head_raw;
+        recv.apply(&mut head);
+        let magic = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+        if magic == MAGICVALUE_SYNC {
+            let mut send = Rc4::new(&tcp_obf_rc4_key(key_hash, MAGIC_SERVER, &rand));
+            send.discard(1024);
+            negotiated = Some((recv, send, head));
+            break;
+        }
     }
+    let (mut recv, mut send, head) = negotiated.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "obfuscation handshake failed: bad sync magic for every known hash",
+        )
+    })?;
+
     let pad_len = head[6] as usize;
     if pad_len > 0 {
         let mut pad = vec![0u8; pad_len];
@@ -2441,7 +2463,9 @@ async fn handle_incoming(mut stream: TcpStream, peer: SocketAddr, ctx: Arc<Uploa
         // ── Obfuscation negotiation ───────────────────────────────────────────
         // Plaintext streams pass through with default (no-op) ciphers; an
         // obfuscated peer is decrypted from here on.
-        let mut ciphers = negotiate_inbound_obfuscation(&mut stream, &our_hash, OP_TIMEOUT).await?;
+        let mut ciphers =
+            negotiate_inbound_obfuscation(&mut stream, &our_hash, ctx.announce_hash.as_ref(), OP_TIMEOUT)
+                .await?;
         if ciphers.is_obfuscated() {
             debug!(%peer, "Negotiated inbound TCP obfuscation");
         }
@@ -3142,7 +3166,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut ciphers =
-                negotiate_inbound_obfuscation(&mut stream, &our_hash, Duration::from_secs(5))
+                negotiate_inbound_obfuscation(&mut stream, &our_hash, None, Duration::from_secs(5))
                     .await
                     .unwrap();
             assert!(ciphers.is_obfuscated(), "server must detect obfuscation");
@@ -3194,6 +3218,76 @@ mod tests {
         server.await.unwrap();
     }
 
+    /// A peer that found us as a Kad source published for ed3k discovery (§14) keys
+    /// its obfuscation to our *announce* hash, not our credit hash. The server, given
+    /// a different credit `our_hash`, still negotiates because it accepts the announce
+    /// hash as a second candidate — and a HELLO round-trips over the keystream.
+    #[tokio::test]
+    async fn inbound_obfuscation_accepts_announce_hash() {
+        let credit_hash = [0x5au8; 16];
+        let announce_hash = [0xa7u8; 16]; // the derived §14.2 hash, distinct
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut ciphers = negotiate_inbound_obfuscation(
+                &mut stream,
+                &credit_hash,
+                Some(&announce_hash),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            assert!(
+                ciphers.is_obfuscated(),
+                "server must accept the announce key"
+            );
+            let (_p, opcode, payload) = read_frame(&mut stream, &mut ciphers).await.unwrap();
+            assert_eq!(opcode, OP_HELLO);
+            write_frame(&mut stream, &mut ciphers, OP_HELLOANSWER, &payload)
+                .await
+                .unwrap();
+        });
+
+        // Requester keyed to the announce hash (what Kad handed it), not credit.
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let rand = random_tcp_key();
+        let mut send = Rc4::new(&tcp_obf_rc4_key(&announce_hash, MAGIC_REQUESTER, &rand));
+        let mut recv = Rc4::new(&tcp_obf_rc4_key(&announce_hash, MAGIC_SERVER, &rand));
+        send.discard(1024);
+        recv.discard(1024);
+        let mut header = vec![obf_marker_byte()];
+        header.extend_from_slice(&rand);
+        let mut enc = Vec::new();
+        enc.extend_from_slice(&MAGICVALUE_SYNC.to_le_bytes());
+        enc.push(ENM_OBFUSCATION);
+        enc.push(ENM_OBFUSCATION);
+        enc.push(0);
+        send.apply(&mut enc);
+        header.extend_from_slice(&enc);
+        stream.write_all(&header).await.unwrap();
+
+        let mut resp = [0u8; 6];
+        stream.read_exact(&mut resp).await.unwrap();
+        recv.apply(&mut resp);
+        assert_eq!(&resp[..4], &MAGICVALUE_SYNC.to_le_bytes());
+
+        let mut ciphers = ObfCiphers {
+            send: Some(send),
+            recv: Some(recv),
+        };
+        let hello = build_hello(&[0x11u8; 16], 4662, 4672, "tester", true);
+        write_frame(&mut stream, &mut ciphers, OP_HELLO, &hello)
+            .await
+            .unwrap();
+        let (_p, opcode, payload) = read_frame(&mut stream, &mut ciphers).await.unwrap();
+        assert_eq!(opcode, OP_HELLOANSWER);
+        assert_eq!(payload, hello, "payload must round-trip through RC4");
+
+        server.await.unwrap();
+    }
+
     /// A plaintext stream (first byte is a protocol header) is detected as such:
     /// the negotiator consumes nothing and returns no-op ciphers, so the regular
     /// frame reader sees the untouched frame.
@@ -3204,10 +3298,14 @@ mod tests {
 
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut ciphers =
-                negotiate_inbound_obfuscation(&mut stream, &[0u8; 16], Duration::from_secs(5))
-                    .await
-                    .unwrap();
+            let mut ciphers = negotiate_inbound_obfuscation(
+                &mut stream,
+                &[0u8; 16],
+                None,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
             assert!(!ciphers.is_obfuscated(), "0xe3 first byte is plaintext");
             let (proto, opcode, _payload) = read_frame(&mut stream, &mut ciphers).await.unwrap();
             assert_eq!(proto, PROTO_ED2K);

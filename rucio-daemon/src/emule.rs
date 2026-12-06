@@ -826,6 +826,7 @@ pub async fn start_kad_task(config: &Config) -> Result<KadHandle> {
             .external_ip
             .unwrap_or(std::net::Ipv4Addr::UNSPECIFIED),
         user_hash,
+        announce_hash: crate::emule_identity::announce_hash(config),
         ..KadTaskConfig::default()
     };
 
