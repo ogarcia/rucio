@@ -189,16 +189,22 @@ from Rucio, part from ed3k.
   queued chunks to the ed3k network off the loop; outcomes fold back in, the rest
   return to the Rucio queue. In-flight + cooldown guards keep a sourceless file
   from churning its queue. **Sources are the configured bootstrap peers for now.**
-- **B.4 — §14 eD2K-bridge sources (done, recognition side).** When the eMule worker
-  merges fresh Kad sources it notes each one: a source whose eD2K user hash is a
-  §14.2 derived ed3k hash has its ed3k endpoint (address at UDP = eD2K TCP port,
+- **B.4 — §14 eD2K-bridge sources (done, both sides).** *Recognition:* when the eMule
+  worker merges fresh Kad sources it notes each one: a source whose eD2K user hash is
+  a §14.2 derived ed3k hash has its ed3k endpoint (address at UDP = eD2K TCP port,
   §14.1) remembered in a TTL'd, bounded, process-wide registry. The multi-network
   fetch dials the bootstrap peers **plus** these discovered peers (capped per round).
   A discovered peer is verified by the §14.2 obf_id prefix — all a derived user hash
-  reveals before connecting. Only the **recognition/download** half is wired; the
-  **announce** half (letting others find us via a hash derived from our ed3k node ID)
-  stays deferred — it rubs against the stable eMule user hash we keep to avoid
-  `DetectHashChanger` bans.
+  reveals before connecting. *Announce:* when ed3k is enabled we publish a **second**
+  user hash, derived from our ed3k node ID (§14.2), as our Kad source owner, so other
+  ed3k peers recognise us and dial our ed3k endpoint. The eMule **credit** hash is
+  unchanged everywhere else (HELLO, secure-ident, standing) — announcing never resets
+  it. Since the published source owner doubles as the TCP-obfuscation key, the upload
+  server accepts inbound obfuscation keyed to **either** hash (credit tried first,
+  derived as fallback); Kad UDP obfuscation is keyed by node ID, so it is untouched.
+  Two hashes from one endpoint is a static discrepancy resolved at HELLO by
+  secure-identification, not a temporal change, so it does not trip hash-changer
+  protection.
 
 - **B.5 — single add path (done).** A file added by its BLAKE3 root flows through
   the multi-network coordinator, so the standalone ed3k download trigger (its own
