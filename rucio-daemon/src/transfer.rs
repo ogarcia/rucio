@@ -252,6 +252,18 @@ struct ActiveDownload {
     /// Refreshed periodically as providers come and go (and fill their own
     /// partial copies).
     available: Vec<u8>,
+    /// Transfer chunks handed to the ed3k fetcher and thus excluded from the
+    /// Rucio request queue, so the two networks never fetch the same chunk.
+    /// A chunk leaves this set either into `done` (fetched over ed3k) or back
+    /// into `queued` (ed3k failed, a libp2p provider takes over).
+    #[cfg(feature = "ed3k")]
+    ed3k_reserved: HashSet<u32>,
+    /// Set once any chunk is filled over ed3k. At finalize it tells the engine to
+    /// regenerate the full 1 MiB share outboard from the completed file rather
+    /// than promoting the `.part.obao`, which lacks nodes for the ed3k regions.
+    /// Persisted as the `.part.ed3k` marker so a resumed download still knows.
+    #[cfg(feature = "ed3k")]
+    used_ed3k: bool,
 }
 
 impl ActiveDownload {
@@ -650,6 +662,12 @@ impl DownloadEngine {
             _ => vec![0u8; want_len],
         };
 
+        // The `.part.ed3k` marker records that ed3k filled some chunk, so finalize
+        // regenerates the 1 MiB share outboard from the file (the accumulated one
+        // has holes for those regions) rather than promoting it.
+        #[cfg(feature = "ed3k")]
+        let used_ed3k = ed3k_marker_path(&dest_path).exists();
+
         let done_count = done.len();
         let dl = ActiveDownload {
             download_id: row.id,
@@ -667,6 +685,10 @@ impl DownloadEngine {
             inflight_map: HashMap::new(),
             announced: false,
             available: vec![0u8; bitmap_bytes(total_chunks)],
+            #[cfg(feature = "ed3k")]
+            ed3k_reserved: HashSet::new(),
+            #[cfg(feature = "ed3k")]
+            used_ed3k,
         };
 
         self.active.insert(root_hash, dl);
@@ -1131,6 +1153,15 @@ impl DownloadEngine {
     /// completed-but-unsaved download (see [`rehydrate_row`](Self::rehydrate_row)).
     async fn finalize_download(&mut self, root_hash: [u8; 32], dl_id: i64) {
         let part_path = self.active[&root_hash].dest_path.clone();
+        // Whether ed3k filled any chunk: if so, the accumulated 1 MiB
+        // `.part.obao` has holes for those regions and must not be promoted as
+        // the share outboard — regenerate it from the completed file instead.
+        #[cfg(feature = "ed3k")]
+        let used_ed3k = self
+            .active
+            .get(&root_hash)
+            .map(|dl| dl.used_ed3k)
+            .unwrap_or(false);
         // The clean, user-facing name (the DB `name` column — the `.part` is
         // now named with a hash frag, so its stem isn't it). Used for the final
         // file, the notification, and disambiguation.
@@ -1187,19 +1218,52 @@ impl DownloadEngine {
                     to   = %final_path.display(),
                     "Download moved to download_dir"
                 );
-                // The accumulated `.part.obao` is the full outboard (every chunk
-                // was verified). Promote it to the share outboard cache so
-                // serving doesn't recompute it; if this fails the producer
-                // regenerates from the file.
+                // The accumulated `.part.obao` is the full 1 MiB outboard (every
+                // Rucio chunk was verified). Promote it to the share outboard
+                // cache so serving doesn't recompute it; if this fails the
+                // producer regenerates from the file. When ed3k contributed any
+                // chunk, that 1 MiB tree has holes for its regions, so rebuild
+                // the full tree from the finished file instead (also a final
+                // root check over every byte, whichever network supplied it).
                 let part_obao = partial_outboard_path(&part_path);
                 let share_obao = share_outboard_path(&self.outboard_dir, &root_hash);
                 if let Some(parent) = share_obao.parent() {
                     let _ = tokio::fs::create_dir_all(parent).await;
                 }
-                if let Err(e) = crate::fsutil::move_file(&part_obao, &share_obao).await {
+                #[cfg(feature = "ed3k")]
+                let regen_from_file = used_ed3k;
+                #[cfg(not(feature = "ed3k"))]
+                let regen_from_file = false;
+                if regen_from_file {
+                    let fp = final_path.clone();
+                    let regen = tokio::task::spawn_blocking(move || {
+                        rucio_core::protocol::bao::compute_outboard(&fp)
+                            .ok()
+                            .filter(|(root, _, _)| root.as_bytes() == &root_hash)
+                            .map(|(_, ob, _)| ob)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    match regen {
+                        Some(ob) if tokio::fs::write(&share_obao, &ob).await.is_ok() => {}
+                        _ => {
+                            warn!(
+                                root_hash = %hash_hex,
+                                "Mixed-network outboard regen failed; share outboard \
+                                 will be rebuilt on demand"
+                            );
+                            let _ = tokio::fs::remove_file(&share_obao).await;
+                        }
+                    }
+                    let _ = tokio::fs::remove_file(&part_obao).await;
+                } else if let Err(e) = crate::fsutil::move_file(&part_obao, &share_obao).await {
                     debug!("Could not promote outboard sidecar (will regenerate): {e}");
                     let _ = tokio::fs::remove_file(&part_obao).await;
                 }
+                // The ed3k marker is only needed while downloading.
+                #[cfg(feature = "ed3k")]
+                let _ = tokio::fs::remove_file(ed3k_marker_path(&part_path)).await;
                 if let Err(e) =
                     db::downloads::set_dest_path(&self.db, dl_id, final_path.to_str().unwrap_or(""))
                         .await
@@ -1596,6 +1660,11 @@ impl DownloadEngine {
                     peer_state.insert(p, PeerState::default());
                 }
 
+                // The `.part.ed3k` marker survives from a kept `.part` ed3k had
+                // touched, so finalize regenerates the share outboard (see above).
+                #[cfg(feature = "ed3k")]
+                let used_ed3k = ed3k_marker_path(&dest_path).exists();
+
                 let dl = ActiveDownload {
                     download_id: dl_id,
                     priority: row_priority,
@@ -1612,6 +1681,10 @@ impl DownloadEngine {
                     inflight_map: HashMap::new(),
                     announced: false,
                     available: vec![0u8; bitmap_bytes(total_chunks)],
+                    #[cfg(feature = "ed3k")]
+                    ed3k_reserved: HashSet::new(),
+                    #[cfg(feature = "ed3k")]
+                    used_ed3k,
                 };
 
                 self.active.insert(root_hash, dl);
@@ -2202,6 +2275,134 @@ impl DownloadEngine {
     }
 
     // -----------------------------------------------------------------------
+    // ed3k coordination (multi-network download: one `.part`, two networks)
+    // -----------------------------------------------------------------------
+    //
+    // The ed3k fetcher is a cooperative second source for a download keyed by
+    // the same BLAKE3 root. It reserves whole transfer chunks (so a chunk is
+    // filled by exactly one network), fetches them as 256 KiB blocks, verifies
+    // each block against the file root (ed3k §12.4 — the same identity Rucio's
+    // bao checks, and bound to the block's offset), writes the verified bytes
+    // into the shared `.part`, then reports back. The engine stays the single
+    // owner of a download's bookkeeping and folds ed3k's chunks into the same
+    // `done` set as Rucio's — completion, finalize and partial sharing are then
+    // uniform across both networks. finalize regenerates the 1 MiB share
+    // outboard from the completed file (a final whole-file root check) whenever
+    // ed3k contributed, since the accumulated 1 MiB tree skips its regions.
+
+    /// Reserve up to `max` queued transfer chunks for the ed3k fetcher, taking
+    /// them out of the Rucio request queue so the two networks never fetch the
+    /// same chunk. Returns the reserved indices (possibly fewer, or empty when
+    /// nothing is queued or the download is gone). Each must later be reported
+    /// via [`on_ed3k_chunk_done`](Self::on_ed3k_chunk_done) or returned with
+    /// [`fail_ed3k_chunk`](Self::fail_ed3k_chunk).
+    #[cfg(feature = "ed3k")]
+    pub fn reserve_ed3k_chunks(&mut self, root_hash: [u8; 32], max: usize) -> Vec<u32> {
+        let Some(dl) = self.active.get_mut(&root_hash) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for _ in 0..max {
+            let Some(idx) = dl.queued.pop_front() else {
+                break;
+            };
+            dl.ed3k_reserved.insert(idx);
+            out.push(idx);
+        }
+        out
+    }
+
+    /// Context the ed3k fetcher needs to fill a reserved chunk: the `.part` path
+    /// to write into and the file geometry to place each 256 KiB block at its
+    /// offset. `None` if the download is no longer active.
+    #[cfg(feature = "ed3k")]
+    pub fn ed3k_part_context(&self, root_hash: &[u8; 32]) -> Option<Ed3kPartContext> {
+        self.active.get(root_hash).map(|dl| Ed3kPartContext {
+            part_path: dl.dest_path.clone(),
+            total_size: dl.total_size,
+            chunk_size: dl.chunk_size,
+        })
+    }
+
+    /// Hand a reserved chunk back to the Rucio queue (ed3k could not fetch it)
+    /// and re-dispatch so a libp2p provider can pick it up. A no-op if the chunk
+    /// was already completed in the meantime.
+    #[cfg(feature = "ed3k")]
+    pub async fn fail_ed3k_chunk(&mut self, root_hash: [u8; 32], chunk_idx: u32) {
+        if let Some(dl) = self.active.get_mut(&root_hash) {
+            dl.ed3k_reserved.remove(&chunk_idx);
+            if !dl.done.contains(&chunk_idx) && !dl.queued.contains(&chunk_idx) {
+                dl.queued.push_back(chunk_idx);
+            }
+        }
+        self.dispatch_requests(root_hash).await;
+    }
+
+    /// Report that the ed3k fetcher has written and verified a reserved chunk
+    /// into the shared `.part`. The fetcher has already checked the chunk's
+    /// 256 KiB blocks against the file's BLAKE3 root (ed3k §12.4) and placed
+    /// them at their offsets, so the engine folds the chunk into the shared
+    /// `done` set directly; the whole-file root check at finalize is the
+    /// backstop. Finalizes when the download is complete, else re-dispatches.
+    #[cfg(feature = "ed3k")]
+    pub async fn on_ed3k_chunk_done(&mut self, root_hash: [u8; 32], chunk_idx: u32) {
+        let (dl_id, total_size, chunk_size, dest_path, newly, first_ed3k) = {
+            let Some(dl) = self.active.get_mut(&root_hash) else {
+                return;
+            };
+            dl.ed3k_reserved.remove(&chunk_idx);
+            let newly = dl.done.insert(chunk_idx);
+            if newly {
+                dl.queued.retain(|&q| q != chunk_idx);
+                dl.in_flight.remove(&chunk_idx);
+            }
+            let first_ed3k = !std::mem::replace(&mut dl.used_ed3k, true);
+            (
+                dl.download_id,
+                dl.total_size,
+                dl.chunk_size,
+                dl.dest_path.clone(),
+                newly,
+                first_ed3k,
+            )
+        };
+
+        // The marker makes finalize regenerate the 1 MiB share outboard from the
+        // file and survives a restart. Written once, on the first ed3k chunk.
+        if first_ed3k {
+            let _ = tokio::fs::write(ed3k_marker_path(&dest_path), []).await;
+        }
+
+        if newly {
+            let sz =
+                (total_size - chunk_idx as u64 * chunk_size as u64).min(chunk_size as u64) as u32;
+            if let Err(e) = db::downloads::chunk_done(&self.db, dl_id, chunk_idx, sz).await {
+                warn!(id = dl_id, chunk_idx, "chunk_done (ed3k) error: {e}");
+            }
+
+            // Partial sharing: we now hold a verified chunk, so announce on the
+            // Rucio DHT (the file is one identity across networks). Announce once.
+            let announce = self
+                .active
+                .get_mut(&root_hash)
+                .map(|dl| !std::mem::replace(&mut dl.announced, true))
+                .unwrap_or(false);
+            if announce {
+                let _ = self
+                    .cmd_tx
+                    .send(NodeCmd::StartProviding(root_hash.to_vec()))
+                    .await;
+            }
+        }
+
+        match self.active.get(&root_hash) {
+            Some(dl) if dl.is_complete() => self.finalize_download(root_hash, dl_id).await,
+            Some(_) => self.dispatch_requests(root_hash).await,
+            None => {}
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // Availability (`/have`)
     // -----------------------------------------------------------------------
 
@@ -2389,6 +2590,29 @@ fn partial_outboard_path(dest_path: &std::path::Path) -> PathBuf {
     let mut s = dest_path.as_os_str().to_owned();
     s.push(".obao");
     PathBuf::from(s)
+}
+
+/// Zero-byte marker written beside the `.part` the first time ed3k fills a chunk.
+/// Its presence makes finalize regenerate the 1 MiB share outboard from the
+/// completed file (the accumulated `.part.obao` has holes for ed3k's regions) and
+/// survives a restart, so a resumed mixed download still regenerates.
+#[cfg(feature = "ed3k")]
+fn ed3k_marker_path(dest_path: &std::path::Path) -> PathBuf {
+    let mut s = dest_path.as_os_str().to_owned();
+    s.push(".ed3k");
+    PathBuf::from(s)
+}
+
+/// What the ed3k fetcher needs to fill a reserved chunk into a shared download:
+/// the `.part` to write verified bytes into and the file geometry to place each
+/// 256 KiB block at its offset. Obtained from
+/// [`DownloadEngine::ed3k_part_context`]. Blocks are verified against the file's
+/// BLAKE3 root by the fetcher (ed3k §12.4) before being written.
+#[cfg(feature = "ed3k")]
+pub struct Ed3kPartContext {
+    pub part_path: PathBuf,
+    pub total_size: u64,
+    pub chunk_size: u32,
 }
 
 /// The cached full outboard for a *completed* share, keyed by root hash:
@@ -3026,6 +3250,10 @@ mod tests {
             inflight_map: HashMap::new(),
             announced: false,
             available: vec![0u8; bitmap_bytes(total)],
+            #[cfg(feature = "ed3k")]
+            ed3k_reserved: HashSet::new(),
+            #[cfg(feature = "ed3k")]
+            used_ed3k: false,
         }
     }
 
@@ -4382,5 +4610,140 @@ mod tests {
 
         assert!(res.is_err(), "unusable dest must surface an error");
         assert!(part.exists(), ".part is preserved — nothing is lost");
+    }
+
+    // -----------------------------------------------------------------------
+    // ed3k coordination (B.1): reservation and done-folding
+    // -----------------------------------------------------------------------
+
+    #[cfg(feature = "ed3k")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ed3k_reserve_hides_chunks_from_rucio_and_fail_returns_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut engine, rx, _db) = make_engine(&tmp).await;
+        let (acker, stop) = spawn_acker(rx);
+
+        let hash = [0x44u8; 32];
+        let mut dl = test_download(4);
+        dl.providers = vec![peer(1)];
+        dl.queued = (0..4).collect();
+        engine.active.insert(hash, dl);
+
+        // Reserve the first two chunks for ed3k: they leave the Rucio queue.
+        assert_eq!(engine.reserve_ed3k_chunks(hash, 2), vec![0, 1]);
+        {
+            let dl = engine.active.get(&hash).unwrap();
+            assert_eq!(dl.queued.iter().copied().collect::<Vec<_>>(), vec![2, 3]);
+            assert!(dl.ed3k_reserved.contains(&0) && dl.ed3k_reserved.contains(&1));
+        }
+
+        // Rucio dispatch must never put a reserved chunk in flight.
+        engine.dispatch_requests(hash).await;
+        {
+            let dl = engine.active.get(&hash).unwrap();
+            assert!(!dl.in_flight.contains(&0) && !dl.in_flight.contains(&1));
+        }
+
+        // Failing a reserved chunk hands it back to Rucio.
+        engine.fail_ed3k_chunk(hash, 0).await;
+        {
+            let dl = engine.active.get(&hash).unwrap();
+            assert!(!dl.ed3k_reserved.contains(&0));
+            assert!(
+                dl.queued.contains(&0) || dl.in_flight.contains(&0),
+                "failed ed3k chunk must be back on the Rucio path"
+            );
+        }
+
+        let _ = stop.send(());
+        let _ = acker.await.unwrap();
+    }
+
+    #[cfg(feature = "ed3k")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ed3k_chunk_done_folds_into_doneset_and_finalizes() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        // Write a reserved chunk's real bytes into the `.part` the way the ed3k
+        // fetcher will once it has verified them against the root (§12.4).
+        fn fetch(data: &[u8], chunk_size: u32, idx: u32, part: &std::path::Path) {
+            let start = idx as u64 * chunk_size as u64;
+            let end = (start + chunk_size as u64).min(data.len() as u64);
+            let mut f = std::fs::OpenOptions::new().write(true).open(part).unwrap();
+            f.seek(SeekFrom::Start(start)).unwrap();
+            f.write_all(&data[start as usize..end as usize]).unwrap();
+            f.flush().unwrap();
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut engine, rx, _db) = make_engine(&tmp).await;
+        let (acker, stop) = spawn_acker(rx);
+
+        // Two chunks; the file's real content so the finalize root check passes.
+        let chunk_size = 256 * 1024u32;
+        let size = 2 * chunk_size as u64;
+        let data: Vec<u8> = (0..size as usize).map(|i| (i % 251) as u8).collect();
+        let root = blake3::hash(&data);
+        let hash = *root.as_bytes();
+
+        let part_path = tmp.path().join("ed3kdl.part");
+        std::fs::File::create(&part_path)
+            .unwrap()
+            .set_len(size)
+            .unwrap();
+
+        // An active download whose whole file is reserved for ed3k.
+        let mut dl = test_download(2);
+        dl.chunk_size = chunk_size;
+        dl.total_size = size;
+        dl.total_chunks = 2;
+        dl.dest_path = part_path.clone();
+        dl.partial_outboard = Arc::new(std::sync::Mutex::new(vec![
+            0u8;
+            rucio_core::protocol::bao::outboard_len(size)
+        ]));
+        dl.available = vec![0u8; bitmap_bytes(2)];
+        dl.ed3k_reserved = [0u32, 1].into_iter().collect();
+        dl.queued.clear();
+        dl.done.clear();
+        engine.active.insert(hash, dl);
+
+        // ed3k fetches chunk 0 and reports it: folded into `done`, still incomplete.
+        fetch(&data, chunk_size, 0, &part_path);
+        engine.on_ed3k_chunk_done(hash, 0).await;
+        {
+            let dl = engine.active.get(&hash).expect("still downloading");
+            assert!(dl.done.contains(&0));
+            assert!(!dl.ed3k_reserved.contains(&0));
+            assert!(dl.used_ed3k);
+            assert!(!dl.is_complete());
+        }
+        assert!(
+            ed3k_marker_path(&part_path).exists(),
+            "first ed3k chunk must drop the finalize marker"
+        );
+
+        // ed3k fetches the last chunk: the download completes and finalizes.
+        fetch(&data, chunk_size, 1, &part_path);
+        engine.on_ed3k_chunk_done(hash, 1).await;
+
+        assert!(
+            !engine.active.contains_key(&hash),
+            "a fully ed3k-fed download must finalize and leave the active map"
+        );
+        assert!(!part_path.exists(), ".part moved into place on finalize");
+        assert!(
+            !ed3k_marker_path(&part_path).exists(),
+            "the marker is cleaned up on finalize"
+        );
+        // The 1 MiB share outboard was regenerated from the completed file.
+        let share_obao = share_outboard_path(&tmp.path().join("outboards"), &hash);
+        assert!(
+            share_obao.exists(),
+            "mixed-network finalize must rebuild the 1 MiB share outboard"
+        );
+
+        let _ = stop.send(());
+        let _ = acker.await.unwrap();
     }
 }
