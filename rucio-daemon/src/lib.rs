@@ -106,6 +106,10 @@ pub fn ensure_crypto_provider() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
+        // Deprecated since rustls 0.23.48 for lacking post-quantum suites; we
+        // use ring deliberately (small binary, runtime CPU dispatch, no
+        // AVX-512), so the nudge towards aws-lc-rs/PQ does not apply.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }
