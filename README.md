@@ -24,6 +24,17 @@
 
 ---
 
+> [!WARNING]
+> **This `ed3k` branch is a parked, non-functional experiment — do not build on it.**
+> It was a spike to bridge Rucio to the
+> [ed3k protocol](https://github.com/ed3k-protocol/ed3k-spec) for file exchange.
+> ed3k welds its transport port to the eD2K TCP port and needs its source hints to
+> ride eD2K source exchange and server channels, which Rucio cannot carry without
+> adopting a derived user hash and an eD2K-coupled port. We decline that trade-off
+> (see [ed3k-spec issue #1](https://github.com/ed3k-protocol/ed3k-spec/issues/1)),
+> so the bridge stays here for reference and will be removed. The shared
+> BLAKE3-root + Bao file identity — the only part worth keeping — is already on `master`.
+
 A decentralized peer-to-peer file sharing application built in Rust, inspired by
 eMule and MLDonkey and adapted to modern infrastructure.
 
