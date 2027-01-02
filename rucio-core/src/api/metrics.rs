@@ -12,7 +12,7 @@ use utoipa::ToSchema;
 /// `None` when nothing has been downloaded yet, so the ratio is undefined —
 /// callers render that as "∞" when anything was uploaded, else zero.
 pub fn share_ratio(uploaded_bytes: u64, downloaded_bytes: u64) -> Option<f64> {
-    (downloaded_bytes > 0).then(|| uploaded_bytes as f64 / downloaded_bytes as f64)
+    (downloaded_bytes > 0).then_some(uploaded_bytes as f64 / downloaded_bytes as f64)
 }
 
 /// Per-session transfer counters (since last daemon start, in memory only).
@@ -76,21 +76,6 @@ impl TotalMetrics {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn share_ratio_edge_cases() {
-        // Undefined while nothing is downloaded, regardless of uploads.
-        assert_eq!(share_ratio(0, 0), None);
-        assert_eq!(share_ratio(500, 0), None);
-        // Normal ratio.
-        assert_eq!(share_ratio(3000, 1000), Some(3.0));
-        assert_eq!(share_ratio(0, 1000), Some(0.0));
-    }
-}
-
 /// Response body for `GET /api/v1/metrics`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct MetricsResponse {
@@ -139,4 +124,19 @@ pub struct HealthResponse {
     /// unavailable at build time.
     #[serde(default)]
     pub commit: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn share_ratio_edge_cases() {
+        // Undefined while nothing is downloaded, regardless of uploads.
+        assert_eq!(share_ratio(0, 0), None);
+        assert_eq!(share_ratio(500, 0), None);
+        // Normal ratio.
+        assert_eq!(share_ratio(3000, 1000), Some(3.0));
+        assert_eq!(share_ratio(0, 1000), Some(0.0));
+    }
 }

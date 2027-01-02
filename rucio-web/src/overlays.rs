@@ -656,7 +656,8 @@ fn session_split(
     let r_dc = download_conns.saturating_sub(download_conns_emule);
     let r_uc = upload_conns.saturating_sub(upload_conns_emule);
     // A per-column ratio from that column's own up/down bytes.
-    let ratio = |up: u64, down: u64| -> Option<f64> { (down > 0).then(|| up as f64 / down as f64) };
+    let ratio =
+        |up: u64, down: u64| -> Option<f64> { (down > 0).then_some(up as f64 / down as f64) };
     let show_rej = s.chunks_rejected > 0;
 
     view! {
